@@ -46,10 +46,18 @@ All times are the mini's clock (PST), 2026-12-05.
 | 8 | 02:30 | v3 + --spec-min-p 0 (all drafts in one go) | 0-ctx 66.2, 8k 62.9, 32k 56.9 | v3 63.5 / 63.2 / 60.5 | REJECT (32k -6%, 0-ctx inside noise) |
 | 9 | 02:35 | v3 + --spec 8 | decode 63.9, prefill 1,119 / 1,285 | spec 6: 63.1, 1,122 / 1,288 | REJECT (nothing over --spec 6) |
 | 10 | 02:39 | v3 + --spec 8 --mtp-max-t 4 | decode 64.3, prefill 1,120 / 1,286 | spec 6 63.1, v3 64.6 | REJECT (noise) |
+| 11 | 03:20 | PROFILE v3 + --spec 4 --spec-min-p 0 (STRATA_DECODE_TIMING=1, essay prompt, temperature 0) | 313 windows, avg T 3.99, 1.97 tokens/window, 27.5 ms/window = verify 20.7 + draft 6.0 (2 ms a draft when all are launched at once; 3.4 ms each with the threshold's round trip); verify is nearly flat in T | | finding: fewer drafts with no threshold test should win |
+| 12 | 03:24 | v3 + --spec 6 --mtp-max-t 4 --spec-min-p 0 (3 fixed drafts, window cap 6) | decode 66.0 / 62.2 / 60.9 (0 / 8k / 32k), prefill 1,030 / 1,166 | best 63.6, 63.1 / 62.5, 61.9 / 61.8, 60.6, prefill 1,123 / 1,287 | REJECT (prefill -8%) |
+| 13 | 03:31 | v3 + --spec 6 --mtp-max-t 3 --spec-min-p 0 (2 fixed drafts, window cap 6) | decode 67.5 / 63.8 / 59.7, prefill 1,028 / 1,166 | same controls | REJECT (prefill -8%). Finding: prefill follows the verify window cap, not --spec or the threshold: cap 8 reads a 2,048-token chunk ~150 ms faster than cap 6 (every cap-8 run 1,118-1,123 / 1,285-1,288, every cap-6 run 1,027-1,030 / 1,164-1,166). With --mtp-max-t unset, --spec 6 means MTP windows of 6 and a cap of 8 (suffix lookups add 2). Cause not found |
+| 14 | 03:40 | v3 + --spec 8 --mtp-max-t 3 --spec-min-p 0 (2 fixed drafts, cap 8) | 66.9 / 64.3 / 64.8; repeat 68.2 / 65.9 / 60.8; prefill 1,121 / 1,287 | best 64.7, 64.1, 63.6, 62.8 / 62.2, 62.3, 62.3, 62.3 / 61.9, 63.7, 61.9, 60.9 | better than best at 0 and 8k, 32k split; superseded by #16 |
+| 15 | 03:48 | v3 + --spec 8 --mtp-max-t 4 --spec-min-p 0 (3 fixed drafts, cap 8) | 61.8 / 61.7 / 60.3 | best 64.7, 64.1 / 62.2, 62.3 / 61.9, 63.7 | REJECT (-4% at 0 context) |
+| 16 | 03:56 | v3 + --spec 8 --mtp-max-t 2 --spec-min-p 0 (1 fixed draft, cap 8) | 68.6 / 67.6 / 66.8; repeats 67.9 / 70.9 / 65.0 and 69.3 / 66.4 / 65.9; prefill 1,118-1,120 / 1,286-1,287 | best 64.1, 63.5, 63.6, 62.8 / 62.3, 62.0, 62.3, 62.3 / 63.7, 62.2, 61.9, 60.9; prefill 1,120-1,123 / 1,287-1,288 | KEEP: decode +8% / +8% / +6% at 0 / 8k / 32k over the control medians, three runs, each beats every control; prefill unchanged |
 
-Plateau of the config levers: #7, #9, #10 landed inside noise. best-config.json = v3 + --spec 6.
+Plateau of the config levers at 02:44: #7, #9, #10 landed inside noise. best-config.json = v3 + --spec 6 (best1).
+After the profile of #11 the draft count was reopened (a new reason: per-draft cost measured). best-config.json since 04:19 =
+v3 + --spec 8 --mtp-max-t 2 --spec-min-p 0 (best2): one MTP draft per window, verify window cap 8.
 
-## Final (best-config = v3 + --spec 6, engine sha256 0058af0f..., 2026-12-05 02:44-03:04)
+## Final of best1 (superseded by best2 below; best-config = v3 + --spec 6, engine sha256 0058af0f..., 2026-12-05 02:44-03:04)
 Stability ladder (needle task, temperature 0, unique cold prompts, KV q4_0, window 500,480): the needle is returned exactly at
 7,820 / 31,432 / 127,942 / 249,974 (50%) / 498,943 (100%) prompt tokens; prefill 952 / 1,267 / 1,666 / 1,674 / 1,571 tok/s;
 TTFT at 499K 317.7 s.
@@ -68,26 +76,47 @@ decode stays, aggregate falls.
 Extra checks on the same server: reasoning split (answer 130, reasoning_content present), tools round trip (get_weather,
 code quoted), vision (the text of a PNG read back; the vision tower runs on the Mac's GPU).
 
+## Final (best2: best-config = v3 + --spec 8 --mtp-max-t 2 --spec-min-p 0, engine sha256 0058af0f..., 2026-12-05 04:19-04:39)
+Stability ladder (needle task, temperature 0, unique cold prompts, KV q4_0, window 500,480): the needle is returned exactly at
+7,820 / 31,432 / 127,942 / 249,974 (50%) / 498,943 (100%) prompt tokens; prefill 954 / 1,268 / 1,666 / 1,678 / 1,575 tok/s;
+TTFT at 499K 316.8 s.
+Standard table (sweep.sh, prose, thinking off, medians, runs/2026-12-05-speed-bench-best2):
+
+| prefill size | prefill speed | decode speed | concurrency | kv cache | gpu count |
+|---|---|---|---|---|---|
+| 8k | 1,191 tok/s | 69.1 tok/s | 1 | q4_0, 500,480 tokens | 1 |
+| 8k | 1,157 tok/s | 67.4 tok/s per stream (40.1 aggregate) | 2 | q4_0, 500,480 tokens | 1 |
+| 8k | 1,142 tok/s | 67.6 tok/s per stream (35.8 aggregate) | 4 | q4_0, 500,480 tokens | 1 |
+| 32k | 1,282 tok/s | 66.6 tok/s | 1 | q4_0, 500,480 tokens | 1 |
+| 32k | 1,286 tok/s | 65.3 tok/s per stream (22.0 aggregate) | 2 | q4_0, 500,480 tokens | 1 |
+
+0-context prose C1: decode 67.6 tok/s, TTFT 0.71 s.
+Extra checks on the same server (logs/gates_extra-best2.json): reasoning split (answer 130, reasoning_content present),
+tools round trip (get_weather, code quoted), vision (the text "KIWI 4821" of a PNG read back exactly).
+
 ## STATUS
 | metric | baseline (v1b, first correct build) | now | practical ceiling (THEORY.md) | how measured |
 |---|---|---|---|---|
-| decode C1, 0 context | 49.5 tok/s | 62.5 tok/s (+26%) | ~250 tok/s | sweep.sh, median of 6, prose, thinking off |
-| decode C1, 8k | 49.3 tok/s | 66.1 tok/s (+34%) | | median of 3 |
-| decode C1, 32k | 47.2 tok/s | 61.5 tok/s (+30%) | | median of 3 |
-| prefill 8k | 1,057 tok/s | 1,188 tok/s (+12%) | ~6,200 tok/s | median of 3, cold unique prompts |
-| prefill 32k | 1,159 tok/s | 1,283 tok/s (+11%) | | median of 3 |
+| decode C1, 0 context | 49.5 tok/s | 67.6 tok/s (+37%) | ~250 tok/s | sweep.sh, median of 6, prose, thinking off |
+| decode C1, 8k | 49.3 tok/s | 69.1 tok/s (+40%) | | median of 3 |
+| decode C1, 32k | 47.2 tok/s | 66.6 tok/s (+41%) | | median of 3 |
+| prefill 8k | 1,057 tok/s | 1,191 tok/s (+13%) | ~6,200 tok/s | median of 3, cold unique prompts |
+| prefill 32k | 1,159 tok/s | 1,282 tok/s (+11%) | | median of 3 |
 | context | 500,480 tokens, needle exact at 498,977 | same, needle exact at 498,943 | one 500K sequence fits | ladder |
 
 What gave the gains: the F16 GEMV rows kernel (+21% decode), the router's fast top-k and one routing launch pair per
-window (+5% decode), --spec 6 (+9% prefill).
-What limits further gains (profile of v2, 28.4 ms per verify window at 1.71 tokens per window):
-- the draft step: 6.9 ms per window; with a draft threshold every draft is a round trip over USB (launch, wait for the
-  drafted token in mapped memory, launch the next);
+window (+5% decode), a verify window cap of 8 tokens (+9% prefill), one MTP draft per window with no threshold test
+(+6-8% decode).
+What limits further gains (profile of v2 with thresholded drafts, 28.4 ms per verify window at 1.71 tokens per window;
+with best2 a window is one verify pass of ~20 ms plus one ~2 ms draft):
+- the verify pass itself: ~20 ms a window and nearly flat in window size, so tokens per window is what is left to
+  raise; a second and third unthresholded draft did not pay (#14, #15), a thresholded one costs a USB round trip;
 - the n-gram rows of each window are read from the SSD and uploaded over USB while the card waits at layer 1 (~1.1 ms);
 - the hyper-connection reads (~3.5 ms over 40 layers) and the EXL3 expert pre stage (in "shared+quant", 3.2 ms);
 - the dense 16-bit matrices and the head are now near their bandwidth floor (dense ~4.5 ms, head 1.2 ms per window).
 - prompts: 60% of a chunk is host grouping round trips per layer over USB; a larger chunk does not fit next to 500K of KV.
 Remaining levers, by estimated value / cost: (1) drafts chained on the card with the threshold test in the graph (no USB
-round trip per draft), est. +8-12% decode, medium; (2) the prompt path's per-layer grouping on the device, est. +30-50%
+round trip per draft; part of this was taken by best2's single unthresholded draft), est. +3-6% decode, medium; (2) the prompt path's per-layer grouping on the device, est. +30-50%
 prefill, large; (3) fusing the hyper-connection read kernels for the window, est. +5%, medium; (4) trading context for
 a 3072/4096 prompt chunk (a smaller KV window frees the VRAM), config only, not tried because 500K was the target.
+(5) find why a verify window cap of 6 costs ~150 ms per 2,048-token prompt chunk (#13): the same mechanism may hide more.

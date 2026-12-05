@@ -1,0 +1,26 @@
+{
+ "model": "qwen4-35b-a3b-exl3-mcg-k3-q4lite",
+ "reasoning": {
+  "ok": true,
+  "finish": "stop",
+  "reasoning_chars": 120,
+  "content": "130",
+  "s": 1.0
+ },
+ "tools": {
+  "called": true,
+  "finish1": "tool_calls",
+  "name": "get_weather",
+  "args": "{\"city\":\"Warsaw\"}",
+  "ok": true,
+  "finish2": "stop",
+  "content": "The confirmation code from the result is **KX-48213**.",
+  "s": 1.63
+ },
+ "vision": {
+  "content": "KIWI 4821",
+  "finish": "stop",
+  "prompt_tokens": 136,
+  "s": 4.76
+ }
+}
