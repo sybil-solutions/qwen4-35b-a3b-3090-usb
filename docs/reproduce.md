@@ -94,6 +94,7 @@ request in the harness sets an output cap.
 ./abchain.sh TAG cfg:label ...   # boot each config and run ab.sh, for control - candidate - control chains
 python bench.py ladder --task needle --temperature 0 --sizes 8000,32000,128000,250000,499000 --out RUN_DIR
 python gates_extra.py image.png  # reasoning split, tool round trip, image
+./pfprof.sh TAG cfg ...          # prompt-path phase times (configs with STRATA_PREFILL_TIMING=1; timings are inflated)
 ```
 
 Prompts are unique (a nonce and a random slice of public-domain prose), so no cell reuses a prefix. Prefill is prompt

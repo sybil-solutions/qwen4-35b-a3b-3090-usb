@@ -52,10 +52,20 @@ All times are the mini's clock (PST), 2026-12-05.
 | 14 | 03:40 | v3 + --spec 8 --mtp-max-t 3 --spec-min-p 0 (2 fixed drafts, cap 8) | 66.9 / 64.3 / 64.8; repeat 68.2 / 65.9 / 60.8; prefill 1,121 / 1,287 | best 64.7, 64.1, 63.6, 62.8 / 62.2, 62.3, 62.3, 62.3 / 61.9, 63.7, 61.9, 60.9 | better than best at 0 and 8k, 32k split; superseded by #16 |
 | 15 | 03:48 | v3 + --spec 8 --mtp-max-t 4 --spec-min-p 0 (3 fixed drafts, cap 8) | 61.8 / 61.7 / 60.3 | best 64.7, 64.1 / 62.2, 62.3 / 61.9, 63.7 | REJECT (-4% at 0 context) |
 | 16 | 03:56 | v3 + --spec 8 --mtp-max-t 2 --spec-min-p 0 (1 fixed draft, cap 8) | 68.6 / 67.6 / 66.8; repeats 67.9 / 70.9 / 65.0 and 69.3 / 66.4 / 65.9; prefill 1,118-1,120 / 1,286-1,287 | best 64.1, 63.5, 63.6, 62.8 / 62.3, 62.0, 62.3, 62.3 / 63.7, 62.2, 61.9, 60.9; prefill 1,120-1,123 / 1,287-1,288 | KEEP: decode +8% / +8% / +6% at 0 / 8k / 32k over the control medians, three runs, each beats every control; prefill unchanged |
+| 17 | 04:50 | PROFILE of the prompt path at window cap 6 and cap 8 (STRATA_PREFILL_TIMING=1, pfprof.sh, 8k and 32k needle prompts) | the whole difference is the host's "after each chunk (the draft layer)": 2,912 vs 2,294 ms at 8k, 10,267 vs 7,732 ms at 32k | | finding (answers #13): after every prompt chunk the MTP draft layer reads the chunk's tokens itself, in groups of window-cap tokens (256 launches per 2,048-token chunk at cap 8, 342 at cap 6). The batched pass for it (Prefill::draft_kv) declines here because it wants the drafter's four matrices as Q8_0 and this runtime pack has them as BF16. Only the cells inside --mtp-window (default 32,768) are read, which is why prefill is 1,28x tok/s at 32k and 1,67x at 128K and above |
+| 18 | 05:00 | best2 + --mtp-window 4096 | decode 70.4 / 66.8 / 66.5, prefill 8k 1,231, 32k 1,749 | best2 68.3, 69.6 / 66.8, 66.3 / 64.8, 65.1, prefill 1,123, 1,119 / 1,287, 1,287 | prefill +10% at 8k, +36% at 32k, decode inside noise. NOT PROMOTED: see below |
+| 19 | 05:07 | best2 + --mtp-window 8192 | decode 68.5 / 67.9 / 65.8, prefill 8k 1,121, 32k 1,659 | same controls (one on each side) | prefill 32k +29%, 8k unchanged (the whole 8k prompt is inside the window), decode inside noise. NOT PROMOTED |
+| 20 | 05:14 | best2 + --mtp-window 1024 | decode 67.9 / 68.2 / 69.4, prefill 8k 1,385, 32k 1,826 | control before only (68.3, 69.6 / 66.8, 66.3 / 64.8, 65.1) | prefill +24% at 8k, +42% at 32k, decode inside noise; no control after it. NOT PROMOTED |
 
 Plateau of the config levers at 02:44: #7, #9, #10 landed inside noise. best-config.json = v3 + --spec 6 (best1).
 After the profile of #11 the draft count was reopened (a new reason: per-draft cost measured). best-config.json since 04:19 =
 v3 + --spec 8 --mtp-max-t 2 --spec-min-p 0 (best2): one MTP draft per window, verify window cap 8.
+
+05:16: the climb stopped here. Another session restarted the server for use (configs/pi-serve.json: best2's arguments,
+model name qwen4-35B, listening on the tailnet address), which ended chain k8 before its last control. #18-#20 are
+therefore measured but not promoted: a smaller draft window was not put through the needle ladder (the draft layer sees
+less of a long prompt, which can lower acceptance there without changing any output), the standard table, the extra
+checks or the registry lab. best-config.json stays best2, and everything published is best2.
 
 ## Final of best1 (superseded by best2 below; best-config = v3 + --spec 6, engine sha256 0058af0f..., 2026-12-05 02:44-03:04)
 Stability ladder (needle task, temperature 0, unique cold prompts, KV q4_0, window 500,480): the needle is returned exactly at
@@ -119,4 +129,9 @@ Remaining levers, by estimated value / cost: (1) drafts chained on the card with
 round trip per draft; part of this was taken by best2's single unthresholded draft), est. +3-6% decode, medium; (2) the prompt path's per-layer grouping on the device, est. +30-50%
 prefill, large; (3) fusing the hyper-connection read kernels for the window, est. +5%, medium; (4) trading context for
 a 3072/4096 prompt chunk (a smaller KV window frees the VRAM), config only, not tried because 500K was the target.
-(5) find why a verify window cap of 6 costs ~150 ms per 2,048-token prompt chunk (#13): the same mechanism may hide more.
+(5) answered by #17. Next two steps when the card is free, both for prefill inside the draft window (8k-32k prompts):
+(a) validate --mtp-window 4096 (ladder to 499K, table, checks, lab) and promote it: config only, 8k +10%, 32k +36%
+measured; (b) let Prefill::draft_kv take BF16 draft matrices so the draft layer's K/V are written by the batched prompt
+path: est. 8k ~1,400-1,440 tok/s in ab.sh's cell with the default window (w1k's 1,385 still pays for 1,088 cells of the old pass). A
+patch for (b) is written but was never built or run (wip/0003-draft-kv-bf16.wip.patch on the mini, not in this
+repository's patches).

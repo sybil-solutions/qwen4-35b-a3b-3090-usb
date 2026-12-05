@@ -95,6 +95,12 @@ Config (`--spec 8 --mtp-max-t 2 --spec-min-p 0`):
 Rejected, with numbers, in `docs/PLAN.md`: draft thresholds 0.3 and 0.65, two and three unthresholded drafts,
 `--prefill 3072`.
 
+Measured but not promoted (`docs/PLAN.md` rows 17-20): the draft layer reads every prompt token inside its attention
+window (`--mtp-window`, default 32,768) in small groups after each chunk, which is why prefill is ~1,280 tok/s at 32k
+and ~1,670 at 128K and above. `--mtp-window 4096` gave prefill 1,231 tok/s at 8k and 1,749 at 32k with decode unchanged
+in one A/B; it was not put through the long-context ladder, the checks or the registry lab, so the best config above
+does not use it.
+
 ## Run it
 
 `docs/reproduce.md` has the steps and says which of them were run from this repository and which were not.
