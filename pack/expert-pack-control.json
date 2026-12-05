@@ -1,0 +1,12 @@
+{
+  "text": {
+    "bytes": 1195008,
+    "sha256": "ec1891ea957650e643a2d1355c00aa712832f50760cf50ea1a5dfb8cff78ddd3",
+    "expected_bytes": 1195008
+  },
+  "mtp": {
+    "bytes": 1195008,
+    "sha256": "4271cd7dd6dfe9af722c6828a81e331f1f0d6e8c157ad30c0c2a2fb71b712ac7",
+    "expected_bytes": 1195008
+  }
+}

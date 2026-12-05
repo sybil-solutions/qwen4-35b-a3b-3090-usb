@@ -1,0 +1,5 @@
+tokenizer/: vocab 248320, merges 247587, pre qwen35, specials {'tokenizer.ggml.eos_token_id': 248046, 'tokenizer.ggml.padding_token_id': 248044, 'tokenizer.ggml.bos_token_id': 248044}
+index.txt: 901 tensors, 0 served natively, 0 in extra.bin, arena 5.27 GiB
+conversions.json: 404 tensors converted to the engine's form (404 exact, 0 rounded; max |err| 0)
+compat-bf16: 324 tensors, 0.71 GiB; expert and PLE table bytes unchanged
+dense-only pack complete; routed experts remain external

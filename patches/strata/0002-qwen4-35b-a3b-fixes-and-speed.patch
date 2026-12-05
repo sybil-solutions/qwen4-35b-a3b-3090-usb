@@ -1,0 +1,463 @@
+diff --git a/include/strata/kernels/ngram.hpp b/include/strata/kernels/ngram.hpp
+index d039b39..58680c9 100644
+--- a/include/strata/kernels/ngram.hpp
++++ b/include/strata/kernels/ngram.hpp
+@@ -28,7 +28,7 @@
+ namespace strata::kernels {
+ 
+ // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
+-inline constexpr int NG_N_EMBD = 2560;          // n_embd
++inline constexpr int NG_N_EMBD = 2048;          // Qwen4-35B-A3B n_embd (was Flash-Next's 2560)
+ inline constexpr int PLE_HEAD_DIM = 128;        // Qwen4-35B-A3B embedding_length_per_layer_input
+ inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
+ inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
+diff --git a/src/core/verify.cpp b/src/core/verify.cpp
+index a7ed9ad..807e774 100644
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -1387,6 +1387,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+         // move into the combine, gate + up share one launch (all bitwise; resident combine path, 2-8 rows only)
+         const WeightRef* w_sgi = lfuse_on(n) && g_lfuse_gate() ? v.get("ffn_gate_inp_shexp.weight") : nullptr;
+         bool sg_ready = false;
++        static const bool route_window_on = [] {
++#if defined(STRATA_HIP_GFX906)
++            return true;
++#else
++            const char* e = std::getenv("STRATA_ROUTE_WINDOW");   // =0: the per-token calls
++            return !(e && e[0] == '0');
++#endif
++        }();
+         if (dec_batch && n > 1 && w_router != nullptr && native_router_enabled() && NE == 512 && K == 10) {
+             try {
+                 if (w_sgi != nullptr)
+@@ -1398,15 +1406,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
+                                           NE, n, cs);
+                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+-#if defined(STRATA_HIP_GFX906)
+-        } else if (dec_batch) {
++        } else if (dec_batch && route_window_on) {   // HOM-496: on CUDA too (Qwen4-35B-A3B: 256 x top-8, no native router)
+             // gfx906: the Coder's 256-expert router (the native router is 512 x 10 only) for the whole window in one
+             // multi-column BF16 projection and one top-k, bitwise the per-token calls (route_window_parity); ~3 ms
+             // of a ~55 ms verify window on 2x MI50.  STRATA_ROUTE_PER_TOKEN=1: the per-token calls.
+             if (!moe_route_window(wt, g, l, K, ss.moe, mixed_ + tb * N, logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n,
+                                   cs, err))
+                 return false;
+-#endif
+         } else
+         for (int t = tb; t < te; ++t) {
+             MoEBuffers mb = ss.moe;
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index 70ebeea..0a42cc7 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -4,7 +4,9 @@
+ #include "strata/kernels/f16_bits.hpp"
+ #include "strata/kernels/pdl.hpp"
+ 
++#include <cuda_fp16.h>
+ #include <cuda_runtime.h>
++#include <cstdint>
+ #include <cstdlib>
+ #include <limits>
+ #include <stdexcept>
+@@ -405,12 +407,113 @@ __global__ void f16_head_mmvf_kernel(const float* __restrict__ x, int64_t ldx,
+     }
+ }
+ 
++// HOM-496 (Qwen4-35B-A3B, 16-bit dense): the kernel above walks one output row per block and re-reads the row once per
++// window token with two block barriers each.  Every non-expert Linear of this model is an F16 matrix, so that kernel
++// was ~19 of 36 ms of a verify window.  This is bf16_f32_mmvf_rows_kernel for F16 weights: RPB output rows per block,
++// the weights loaded as pairs and read ONCE, the activations of all window tokens read once per block.
++// F16 -> F32 is exact (hardware cvt); the accumulation order differs from f16_head_mmvf_kernel (pairs, block-size
++// stride), so outputs agree to FP32 rounding, not bitwise.  STRATA_F16_ROWS=0 restores the old kernel.
++template <int BLOCK_SIZE, int NT, int RPB>
++__global__ void f16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
++                                         float* __restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok) {
++    const int t = threadIdx.x;
++    const int o0 = blockIdx.x * RPB;
++    __shared__ float partials[RPB][NT][32];
++    if constexpr (BLOCK_SIZE > 32) {
++        if (t < 32)
++#pragma unroll
++            for (int r = 0; r < RPB; ++r)
++#pragma unroll
++                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
++        __syncthreads();
++    }
++    float acc[RPB][NT];
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
++    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
++        float2 in[NT];
++#pragma unroll
++        for (int k = 0; k < NT; ++k)
++            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.0f, 0.0f);
++#pragma unroll
++        for (int r = 0; r < RPB; ++r) {
++            if (o0 + r >= n_out) break;
++            const uint32_t weight = __ldg(reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + pair);
++            const float w0 = __half2float(__ushort_as_half((unsigned short) weight));
++            const float w1 = __half2float(__ushort_as_half((unsigned short) (weight >> 16)));
++#pragma unroll
++            for (int k = 0; k < NT; ++k) {
++                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
++                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
++    if constexpr (BLOCK_SIZE > 32) {
++        if ((t & 31) == 0)
++#pragma unroll
++            for (int r = 0; r < RPB; ++r)
++#pragma unroll
++                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
++        __syncthreads();
++        if (t < 32)
++#pragma unroll
++            for (int r = 0; r < RPB; ++r)
++#pragma unroll
++                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
++    }
++    if (t == 0)
++#pragma unroll
++        for (int r = 0; r < RPB; ++r)
++            if (o0 + r < n_out)
++#pragma unroll
++                for (int k = 0; k < NT; ++k)
++                    if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
++}
++
++namespace {
++template <int B>
++void launch_f16_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out,
++                     int n_tok, cudaStream_t st) {
++    constexpr int RPB = 4;
++    const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
++    if (n_tok <= 1) f16_f32_mmvf_rows_kernel<B, 1, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
++    else if (n_tok <= 2) f16_f32_mmvf_rows_kernel<B, 2, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
++    else if (n_tok <= 4) f16_f32_mmvf_rows_kernel<B, 4, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
++    else f16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
++}
++}  // namespace
++
+ void f16_head_gemv_fp32_mmvf(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                              int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+     if (x == nullptr || w == nullptr || y == nullptr || n_in <= 0 || n_in > std::numeric_limits<int>::max() ||
+         n_out <= 0 || n_out > std::numeric_limits<int>::max() || n_tok < 1 || n_tok > 8 || ldx < n_in || ldy < n_out)
+         throw std::invalid_argument("f16_head_gemv_fp32_mmvf: invalid pointers, dimensions, or token count");
+-    f16_head_mmvf_kernel<<<(unsigned) n_out, 128, 0, (cudaStream_t) stream>>>(x, ldx, w, y, ldy, (int) n_in, n_tok);
++    static const bool rows = [] { const char* v = std::getenv("STRATA_F16_ROWS"); return !(v && v[0] == '0'); }();
++    const cudaStream_t st = (cudaStream_t) stream;
++    // the paired loads need an even row length and stride, 4-byte aligned weights and 8-byte aligned activations
++    const bool paired = rows && n_in % 2 == 0 && ldx % 2 == 0 && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
++                        (reinterpret_cast<uintptr_t>(x) & 7u) == 0;
++    if (paired) {
++        const int ni = (int) n_in, no = (int) n_out;
++        switch (mmvf_block_size(n_in)) {
++            case 32: launch_f16_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 64: launch_f16_rows<64>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 96: launch_f16_rows<96>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 128: launch_f16_rows<128>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 160: launch_f16_rows<160>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 192: launch_f16_rows<192>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            case 224: launch_f16_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++            default: launch_f16_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
++        }
++    } else {
++        f16_head_mmvf_kernel<<<(unsigned) n_out, 128, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok);
++    }
+     const cudaError_t error = cudaGetLastError();
+     if (error != cudaSuccess)
+         throw std::runtime_error(std::string("f16_head_gemv_fp32_mmvf launch: ") + cudaGetErrorString(error));
+diff --git a/src/kernels/cuda/native_ple_postops.cu b/src/kernels/cuda/native_ple_postops.cu
+index d9aae46..0667bfa 100644
+--- a/src/kernels/cuda/native_ple_postops.cu
++++ b/src/kernels/cuda/native_ple_postops.cu
+@@ -32,7 +32,7 @@
+ 
+ namespace strata::kernels {
+ namespace {
+-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
++constexpr int N = 2048, H = 4, D = N * H, HISTORY = 9;   // Qwen4-35B-A3B
+ __device__ float warp_sum(float x) {
+     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
+     return x;
+diff --git a/src/kernels/cuda/ple.cu b/src/kernels/cuda/ple.cu
+index f945ef3..b303189 100644
+--- a/src/kernels/cuda/ple.cu
++++ b/src/kernels/cuda/ple.cu
+@@ -235,7 +235,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
+         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
+     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
+     const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+-    static_assert(NG_N_EMBD == 2560 && NG_HC_DIM == 10240, "native PLE key geometry changed");
++    static_assert(NG_N_EMBD == 2048 && NG_HC_DIM == 8192, "native PLE key geometry changed");
+     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
+     cudaStream_t st = (cudaStream_t) stream;
+ 
+diff --git a/src/kernels/cuda/router_top10.cu b/src/kernels/cuda/router_top10.cu
+index 720cec6..1a6db6c 100644
+--- a/src/kernels/cuda/router_top10.cu
++++ b/src/kernels/cuda/router_top10.cu
+@@ -263,7 +263,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
+ }
+ #endif  // STRATA_HIP_GFX906
+ 
+-#if defined(__HIPCC__)
++#if 1   // HOM-496: was __HIPCC__ only.  Plain CUDA; NVIDIA takes it for 64 < n_expert <= 512 (Qwen4-35B-A3B: 256 x top-8)
+ // ---- S6, AMD: the same router, BIT-IDENTICAL, without its serial parts. Measured on RDNA4 (gfx1201) the kernel
+ // above took 39 us per call in decode (16% of the GPU's decode time): the ascending double sum is 512 dependent FP64
+ // adds (~50 cycles each there), the ten selection passes are 20 block barriers, and the renormalisation re-reads its
+@@ -458,6 +458,23 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
+                      RT_MAX_THREADS * 64);
+         std::exit(1);
+     }
++#if !defined(__HIPCC__)
++    {   // HOM-496: the generic kernel below is ~35 us per call (serial FP64 sum, 2k block barriers) and Qwen4-35B-A3B's
++        // 256 x top-8 router has no native fused form.  The fast kernel gives bitwise the same ids and weights.
++        // STRATA_ROUTER_FAST=0: the kernel below.
++        static const bool fast = [] { const char* v = std::getenv("STRATA_ROUTER_FAST"); return !(v && v[0] == '0'); }();
++        if (fast && n_expert > 64 && n_expert <= 512 && k <= 32) {
++            launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
++            const cudaError_t e = cudaGetLastError();
++            if (e != cudaSuccess) {
++                std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
++                std::exit(1);
++            }
++            if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
++            return;
++        }
++    }
++#endif
+ #if defined(STRATA_HIP_GFX906)
+     if (n_expert <= 64 * RW_PER && !std::getenv("STRATA_ROUTER_BLOCK")) {
+         router_top10_wave_kernel<<<(unsigned) n_tokens, 64, 0, (cudaStream_t) stream>>>(logits, n_tokens, n_expert, k,
+diff --git a/src/kernels/ngram.cpp b/src/kernels/ngram.cpp
+index 1b4f59f..371cb8f 100644
+--- a/src/kernels/ngram.cpp
++++ b/src/kernels/ngram.cpp
+@@ -49,12 +49,14 @@ PleConsts ple_artifact_consts() {
+     c.mult[0] = 23703573157769ull;
+     c.mult[1] = 20109073645365ull;
+     c.mult[2] = 8052911324071ull;
++    // Qwen4-35B-A3B (ngram_vocab_size_base 10,000,000): ngram_aux.safetensors, verbatim (the multipliers are
++    // Flash-Next's: same seed, same unigram vocabulary)
+     const uint64_t vocab[PLE_N_HEADS] = {
+-        20000003, 20000023, 20000033, 20000047, 20000059, 20000063, 20000069, 20000077,
+-        20000081, 20000093, 20000107, 20000147, 20000153, 20000159, 20000161, 20000171};
++        10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
++        10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339};
+     const uint64_t offset[PLE_N_HEADS] = {
+-        0,        20000003, 40000026, 60000059, 80000106, 100000165, 120000228, 140000297,
+-        160000374, 180000455, 200000548, 220000655, 240000802, 260000955, 280001114, 300001275};
++        0,        10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
++        80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747};
+     for (int i = 0; i < PLE_N_HEADS; ++i) {
+         c.vocab[i] = vocab[i];
+         c.offset[i] = offset[i];
+diff --git a/src/prefill/kernels.cu b/src/prefill/kernels.cu
+index 0cbc859..8d4a924 100644
+--- a/src/prefill/kernels.cu
++++ b/src/prefill/kernels.cu
+@@ -21,6 +21,7 @@ namespace {
+ 
+ constexpr int N = 2048, HC = 4, D = N * HC, LR = 256, QH = 16;
+ constexpr int S = 128, HK = 16, HV = 32, C = 8192;
++constexpr int TOPK = 8;   // routed experts per token (Qwen4-35B-A3B: num_experts_per_tok 8; Flash-Next had 10)
+ 
+ __device__ __forceinline__ float warp_sum(float v) {
+ #pragma unroll
+@@ -1508,7 +1509,7 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
+ #pragma unroll
+     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
+     float selected = 0.0f, selected_sum = 0.0f;
+-    for (int rank = 0; rank < 10; ++rank) {
++    for (int rank = 0; rank < TOPK; ++rank) {
+         float best = v[0];
+         int ex = lane;
+ #pragma unroll
+@@ -1520,11 +1521,11 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
+             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
+         }
+         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
+-        if (lane == 0) ids[t * 10 + rank] = ex;
++        if (lane == 0) ids[t * TOPK + rank] = ex;
+         if (rank == lane) selected = best;
+     }
+     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
+-    if (lane < 10) wout[t * 10 + lane] = selected / selected_sum;
++    if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
+ }
+ // Strata blob: gate/up codes [1024][512 B], down codes [2048][160 B], gate/up scales [1024][40] f16, down scales [2048][10] f16
+ template <bool HALF>
+@@ -1582,7 +1583,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t*
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+ #pragma unroll
+-    for (int k = 0; k < 10; ++k) s = fmaf(w[t * 10 + k], Dm[(int64_t) slot[t * 10 + k] * N + d], s);
++    for (int k = 0; k < TOPK; ++k) s = fmaf(w[t * TOPK + k], Dm[(int64_t) slot[t * TOPK + k] * N + d], s);
+     bo[i] = s + shared[i] * sigm(sg[t]);
+ }
+ 
+@@ -1595,15 +1596,15 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
+     if (i >= T * (N / 4)) return;
+     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
+     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+-    float4 v[10];
+-    float ww[10];
++    float4 v[TOPK];
++    float ww[TOPK];
+ #pragma unroll
+-    for (int k = 0; k < 10; ++k) {
+-        ww[k] = w[t * 10 + k];
+-        v[k] = *reinterpret_cast<const float4*>(Dm + (int64_t) slot[t * 10 + k] * N + d);
++    for (int k = 0; k < TOPK; ++k) {
++        ww[k] = w[t * TOPK + k];
++        v[k] = *reinterpret_cast<const float4*>(Dm + (int64_t) slot[t * TOPK + k] * N + d);
+     }
+ #pragma unroll
+-    for (int k = 0; k < 10; ++k) {
++    for (int k = 0; k < TOPK; ++k) {
+         s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
+         s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
+     }
+@@ -2008,7 +2009,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
+     else if (n_expert == 256)
+         route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+     else
+-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, 10, ids, weights, stream);
++        strata::kernels::router_top10(logits, (int) T, (int) n_expert, TOPK, ids, weights, stream);
+     check("route");
+ }
+ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
+@@ -2068,9 +2069,9 @@ __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int3
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+ #pragma unroll
+-    for (int k = 0; k < 10; ++k) {
+-        const int32_t r = slot[t * 10 + k];
+-        if (r < rows_local) s = fmaf(w[t * 10 + k], Dm[(int64_t) r * N + d], s);
++    for (int k = 0; k < TOPK; ++k) {
++        const int32_t r = slot[t * TOPK + k];
++        if (r < rows_local) s = fmaf(w[t * TOPK + k], Dm[(int64_t) r * N + d], s);
+     }
+     bo[i] = (s + peer[i]) + shared[i] * sigm(sg[t]);
+ }
+@@ -2080,7 +2081,7 @@ __global__ void peer_scatter_add_kernel(float* __restrict__ sum, const float* __
+     if (i >= n * N) return;
+     const int64_t r = i / N, d = i % N;
+     const int32_t p = pair[r];
+-    float* o = sum + (int64_t) (p / 10) * N + d;
++    float* o = sum + (int64_t) (p / TOPK) * N + d;
+     *o = fmaf(wk[p], rows[i], *o);
+ }
+ __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+@@ -2092,9 +2093,9 @@ __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const in
+     const int64_t t = i / N, d = i % N;
+     float s = 0.0f;
+ #pragma unroll
+-    for (int k = 0; k < 10; ++k) {
+-        const int32_t r = slot[t * 10 + k];
+-        if (r < rows_local) s = fmaf(w[t * 10 + k], Dm[(int64_t) r * N + d], s);
++    for (int k = 0; k < TOPK; ++k) {
++        const int32_t r = slot[t * TOPK + k];
++        if (r < rows_local) s = fmaf(w[t * TOPK + k], Dm[(int64_t) r * N + d], s);
+     }
+     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
+ }
+diff --git a/src/prefill/prefill.cpp b/src/prefill/prefill.cpp
+index e34ab56..b0bf024 100644
+--- a/src/prefill/prefill.cpp
++++ b/src/prefill/prefill.cpp
+@@ -1898,7 +1898,15 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
+ }
+ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
+                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
+-    if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
++    if (!w->native_data) {
++        // Qwen4-35B-A3B (HOM-496): the non-expert Linears are exact FP16 matrices (--canonical-dense), not native
++        // GGUF blocks.  native() ends in the same FP16 x FP16 GEMM after dequantizing; feed it the matrix directly.
++        if (w->resident && w->data && w->kind == core::WeightKind::F16InF32 && (ldx == 0 || ldx == w->ne0)) {
++            gm.f16(X, (const uint16_t*) w->data, Y, T, w->ne1, w->ne0, ldy, 0.0f);
++            return true;
++        }
++        err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false;
++    }
+     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
+     return true;
+ }
+@@ -2450,8 +2458,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                 std::fprintf(stderr, "strata pf-step: chunk from token %lld, layer %lld: %s took %.0f ms (%s / %s)\n",
+                              (long long) p0, (long long) layer, what, ms, cudaGetErrorString(a), cudaGetErrorString(b));
+         };
++        // q4speed debug: STRATA_DBG_LAYER_DUMP=<file>: the first chunk's residual R [T][D] at the top of every layer,
++        // after the PLE block (id 1001) and after the last layer (id LE): records {int64 id, T, D} + T*D float32
++        static const char* dbg_ld = std::getenv("STRATA_DBG_LAYER_DUMP");
++        auto dbg_layer_dump = [&](int64_t id, bool first) {
++            if (dbg_ld == nullptr || c0 != 0) return;
++            cudaStreamSynchronize(m.cs); cudaStreamSynchronize(m.copy);
++            if (std::FILE* f = std::fopen(dbg_ld, first ? "wb" : "ab")) {
++                std::vector<float> rows((size_t) (T * D));
++                cudaMemcpy(rows.data(), m.R, rows.size() * 4, cudaMemcpyDeviceToHost);
++                const int64_t hdr[3] = {id, T, D};
++                std::fwrite(hdr, sizeof hdr, 1, f);
++                std::fwrite(rows.data(), 4, rows.size(), f);
++                std::fclose(f);
++            }
++        };
+         for (int64_t l = LB; l < LE; ++l) {
+             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
++            dbg_layer_dump(l, l == LB);
+             if (l > LB) pf_step("reading the prompt (batched, step sync): the experts and the rest of layer", l - 1);
+             core::progress_at("reading the prompt (batched): layer", l, p0);   // #251: a stall names layer and chunk
+             const core::LayerView v(*m.wt, l);
+@@ -2511,6 +2535,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                 }
+                 stats_.ms_ple += ms_since(tp);
+             }
++            if (l == 1 && ple_on) dbg_layer_dump(1001, false);
+             for (int half = 0; half < 2; ++half) {
+                 // ---- the hyper-connection read of this half
+                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
+@@ -2687,7 +2712,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     split_q(m.Qf, m.q, T, m.cs);
+                     rms_rows(m.q, (const float*) wqn->data, T * NH, 256, 256, EPS, m.cs);
+                     rope(m.q, T, NH, 256, ZV, p0, strata::kernels::rope_scaling(), m.cs);
+-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
++                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);   // was T * 24 (Flash-Next's query heads)
+                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
+                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
+                     // the indexer appends, token by token; then scores + selection for many queries at once:
+@@ -2852,7 +2877,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         if (xk == nullptr) return false;
+                         if (!xk->keep_host.empty()) {
+                             if (xk->mask_host(xk->ctx, m.logits, (int) T, (int) m.g->n_expert,
+-                                              xk->keep_host.data() + (size_t) l * m.g->n_expert, 10, m.cs) != 0) {
++                                              xk->keep_host.data() + (size_t) l * m.g->n_expert, (int) K, m.cs) != 0) {
+                                 err = "prefill: EXL3 keep mask failed";
+                                 return false;
+                             }
+@@ -2864,7 +2889,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                         core::Exl3Gpu* xg = core::exl3_gpu(err);
+                         if (xg == nullptr) return false;
+                         if (xg->mask_host(xg->ctx, m.logits, (int) T, (int) m.g->n_expert,
+-                                          m.host_res + (size_t) l * m.g->n_expert, 10, m.cs) != 0) {
++                                          m.host_res + (size_t) l * m.g->n_expert, (int) K, m.cs) != 0) {
+                             err = "prefill: EXL3 resident-only mask failed";
+                             return false;
+                         }
+@@ -4094,6 +4119,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
+             }
+         }
++        dbg_layer_dump(LE, false);
+         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+         if (issuer.joinable()) {
+             issuer.join();

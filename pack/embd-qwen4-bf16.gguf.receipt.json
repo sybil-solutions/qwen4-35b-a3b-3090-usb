@@ -1,0 +1,14 @@
+{
+  "kind": "candidate_token_embedding_bf16",
+  "tensor": "model.language_model.embed_tokens.weight",
+  "shape": [
+    248320,
+    2048
+  ],
+  "source_storage_dtype": "BF16",
+  "packed_dtype": "BF16",
+  "bytes": 1017118720,
+  "max_abs_roundtrip_error": 0.0,
+  "raw_content_sha256": "41b6777e2a8fa54ce5ba8b9884b61841a76184cc5d9e5c68cbc62f4036f53bb2",
+  "gguf_file": "/native/embd-qwen4-bf16.gguf"
+}

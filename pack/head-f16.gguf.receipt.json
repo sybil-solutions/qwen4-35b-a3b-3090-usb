@@ -1,0 +1,16 @@
+{
+  "kind": "candidate_independent_f16_head",
+  "tensor": "lm_head.weight",
+  "shape": [
+    248320,
+    2048
+  ],
+  "source_storage_dtype": "F16",
+  "packed_dtype": "F16",
+  "bytes": 1017118720,
+  "roundtrip_error": 0.0,
+  "transform": "byte-exact copy",
+  "raw_content_sha256": "1d1da05f189ad3b6cebdc04aaed8a09ff03fe0922c1d8430cae38b51b46bd74b",
+  "gguf_file": "/mnt/nvx/qwen4-native-pack/head-f16.gguf",
+  "source_tree_sha256": "0fe5924b87a84b4cdb43b4ebea694d04b6da9fb0ea41da4db1d875e19c858995"
+}
