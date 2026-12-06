@@ -1,0 +1,27 @@
+q26 ctx=0 C1 wave 0 (warm-up): prompt=[76] prefill=[105.4] decode/stream=[130.5] agg=130.74 out=[544] ttft=[0.721] flags=[]
+q26 ctx=0 C1 wave 1: prompt=[75] prefill=[105.4] decode/stream=[134.78] agg=135.06 out=[485] ttft=[0.711] flags=[]
+q26 ctx=0 C1 wave 2: prompt=[75] prefill=[105.9] decode/stream=[133.27] agg=133.54 out=[503] ttft=[0.708] flags=[]
+q26 ctx=0 C1 wave 3: prompt=[69] prefill=[140.3] decode/stream=[126.45] agg=126.69 out=[529] ttft=[0.492] flags=[]
+q26 ctx=0 C1 wave 4: prompt=[72] prefill=[101.2] decode/stream=[137.0] agg=137.25 out=[557] ttft=[0.711] flags=[]
+q26 ctx=0 C1 wave 5: prompt=[71] prefill=[100.0] decode/stream=[132.24] agg=132.51 out=[491] ttft=[0.71] flags=[]
+q26 ctx=0 C1 wave 6: prompt=[75] prefill=[105.7] decode/stream=[133.99] agg=134.23 out=[551] ttft=[0.71] flags=[]
+SUMMARY {"label": "q26", "ctx": 0, "conc": 1, "task": "prose", "think": 0, "waves": 6, "prompt_tokens": 75, "prefill_tok_s_first_stream": 105.7, "decode_tok_s_per_stream": 133.99, "aggregate_decode_tok_s": 134.23, "ttft_s_p50": 0.71, "ttft_s_max": 0.711, "output_tokens_mean": 519.3, "flags": []}
+q26 ctx=8000 C1 wave 0 (warm-up): prompt=[7838] prefill=[1578.1] decode/stream=[124.74] agg=125.12 out=[329] ttft=[4.967] flags=[]
+q26 ctx=8000 C1 wave 1: prompt=[8091] prefill=[1592.4] decode/stream=[135.19] agg=135.58 out=[351] ttft=[5.081] flags=[]
+q26 ctx=8000 C1 wave 2: prompt=[8540] prefill=[1623.0] decode/stream=[129.3] agg=129.68 out=[337] ttft=[5.262] flags=[]
+q26 ctx=8000 C1 wave 3: prompt=[7732] prefill=[1635.9] decode/stream=[126.07] agg=126.44 out=[342] ttft=[4.726] flags=[]
+SUMMARY {"label": "q26", "ctx": 8000, "conc": 1, "task": "prose", "think": 0, "waves": 3, "prompt_tokens": 8091, "prefill_tok_s_first_stream": 1623.0, "decode_tok_s_per_stream": 129.3, "aggregate_decode_tok_s": 129.68, "ttft_s_p50": 5.081, "ttft_s_max": 5.262, "output_tokens_mean": 343.3, "flags": []}
+q26 ctx=8000 C2 wave 0: prompt=[7825, 7566] prefill=[1565.7, 613.2] decode/stream=[130.21, 126.52] agg=66.05 out=[320, 344] ttft=[4.998, 12.339] flags=[]
+q26 ctx=8000 C2 wave 1: prompt=[7965, 8229] prefill=[1564.5, 613.7] decode/stream=[125.25, 125.53] agg=63.22 out=[354, 345] ttft=[5.091, 13.408] flags=[]
+q26 ctx=8000 C2 wave 2: prompt=[8103, 8017] prefill=[626.3, 1602.0] decode/stream=[125.81, 132.34] agg=65.34 out=[295, 376] ttft=[12.938, 5.004] flags=[]
+SUMMARY {"label": "q26", "ctx": 8000, "conc": 2, "task": "prose", "think": 0, "waves": 3, "prompt_tokens": 8017, "prefill_tok_s_first_stream": 1565.7, "decode_tok_s_per_stream": 126.52, "aggregate_decode_tok_s": 65.34, "ttft_s_p50": 12.339, "ttft_s_max": 13.408, "output_tokens_mean": 339.0, "flags": []}
+q26 ctx=8000 C4 wave 0: prompt=[7994, 8199, 7718, 8145] prefill=[1593.6, 280.1, 606.9, 391.2] decode/stream=[124.78, 128.68, 128.6, 129.63] agg=53.83 out=[342, 360, 399, 355] ttft=[5.016, 29.275, 12.717, 20.82] flags=[]
+q26 ctx=8000 C4 wave 1: prompt=[7558, 7885, 7804, 7856] prefill=[590.4, 287.7, 1537.6, 386.7] decode/stream=[121.96, 126.81, 132.31, 129.6] agg=52.31 out=[311, 335, 363, 297] ttft=[12.802, 27.407, 5.076, 20.313] flags=[]
+SUMMARY {"label": "q26", "ctx": 8000, "conc": 4, "task": "prose", "think": 0, "waves": 2, "prompt_tokens": 7885, "prefill_tok_s_first_stream": 1593.6, "decode_tok_s_per_stream": 128.68, "aggregate_decode_tok_s": 53.83, "ttft_s_p50": 20.313, "ttft_s_max": 29.275, "output_tokens_mean": 345.2, "flags": []}
+q26 ctx=32000 C1 wave 0: prompt=[31122] prefill=[1800.6] decode/stream=[124.22] agg=124.59 out=[343] ttft=[17.284] flags=[]
+q26 ctx=32000 C1 wave 1: prompt=[31204] prefill=[1793.7] decode/stream=[123.45] agg=123.83 out=[325] ttft=[17.396] flags=[]
+q26 ctx=32000 C1 wave 2: prompt=[31452] prefill=[1821.8] decode/stream=[128.92] agg=129.28 out=[367] ttft=[17.264] flags=[]
+SUMMARY {"label": "q26", "ctx": 32000, "conc": 1, "task": "prose", "think": 0, "waves": 3, "prompt_tokens": 31204, "prefill_tok_s_first_stream": 1800.6, "decode_tok_s_per_stream": 124.22, "aggregate_decode_tok_s": 124.59, "ttft_s_p50": 17.284, "ttft_s_max": 17.396, "output_tokens_mean": 345.0, "flags": []}
+q26 ctx=32000 C2 wave 0: prompt=[31246, 31973] prefill=[1792.0, 857.8] decode/stream=[129.38, 125.38] agg=28.01 out=[286, 347] ttft=[17.436, 37.275] flags=[]
+q26 ctx=32000 C2 wave 1: prompt=[31911, 31313] prefill=[849.4, 1807.8] decode/stream=[124.2, 124.73] agg=29.89 out=[345, 343] ttft=[37.567, 17.321] flags=[]
+SUMMARY {"label": "q26", "ctx": 32000, "conc": 2, "task": "prose", "think": 0, "waves": 2, "prompt_tokens": 31911, "prefill_tok_s_first_stream": 1807.8, "decode_tok_s_per_stream": 125.38, "aggregate_decode_tok_s": 29.89, "ttft_s_p50": 37.275, "ttft_s_max": 37.567, "output_tokens_mean": 330.2, "flags": []}

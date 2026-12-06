@@ -33,7 +33,11 @@ namespace exl3_moe_coop_ns {
 
 constexpr int WK = 16;                          // k-split (warps per block)
 constexpr int WNT = MOE_COOP_WNT;               // adjacent n-tiles per warp
+#ifndef MOE_COOP_PF_OVERRIDE
 constexpr int PF = 4;                           // prefetch ring depth
+#else
+constexpr int PF = MOE_COOP_PF_OVERRIDE;        // q4speed: deeper ring (folds stay every FOLD slices: the same sums)
+#endif
 constexpr int FOLD = 4;                         // fp16 -> fp32 fold cadence
 constexpr int THREADS = WK * 32;
 constexpr int COLS = WNT * 16;                  // columns per warp
@@ -51,7 +55,7 @@ static_assert(THREADS == MOE_COOP_THREADS, "block size mismatch");
 
 // Register-dequant widths (shuffle extraction, no staging). 3 bpw stays on the staged generic
 // path on Ampere where its register form loses to the block-pipelined kernel)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 860 && !defined(EXL3_COOP_REG3)   // q4speed: EXL3_COOP_REG3 = register form for 3 bpw too
 template <int bits>
 constexpr bool tile_reg() { return bits == 2 || bits == 4; }
 #else
@@ -359,7 +363,7 @@ __device__ __forceinline__ void gemv_tile
     constexpr bool REG = HALF ? false : tile_reg<bits>();
     constexpr int TWORDS = HALF ? 4 * (2 * bits + 1) : 8 * bits;              // uint32 per 16x16 tile
     constexpr int GWORDS = WNT * TWORDS;                                        // uint32 per warp per k-slice
-    constexpr int LOADS = REG ? (bits == 2 ? WNT / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);
+    constexpr int LOADS = REG ? (bits == 2 ? (WNT + 1) / 2 : WNT) : CEIL_DIVIDE(GWORDS, 32);   // q4speed: (WNT + 1) / 2 (= WNT / 2 for even WNT)
     constexpr int LSTRIDE = (REG && bits == 3) ? 24 : 32;
     constexpr int WN = tile_wn<WIDE>();
     constexpr int WKK = tile_wk<WIDE>();

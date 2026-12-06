@@ -1,0 +1,53 @@
+{
+  "positions": 12800,
+  "vocab": 248320,
+  "forward_kld_nats": 0.02275276794283804,
+  "teacher_perplexity": 2.6025810409565766,
+  "candidate_perplexity": 2.613335190472203,
+  "candidate_nll_nats": 0.960627256333828,
+  "teacher_nll_nats": 0.9565036606788635,
+  "perplexity_delta": 0.010754149515626477,
+  "teacher_argmax_in_candidate_top1": 0.9515625,
+  "teacher_argmax_in_candidate_top3": 0.995234375,
+  "teacher_argmax_in_candidate_top5": 0.998359375,
+  "candidate_argmax_in_teacher_top1": 0.9515625,
+  "candidate_argmax_in_teacher_top3": 0.995546875,
+  "candidate_argmax_in_teacher_top5": 0.99859375,
+  "reference": "teacher",
+  "candidate": "q8sim-mcg3",
+  "reference_model": "/model",
+  "candidate_model": "/model",
+  "panel": "/work/eval/panel_tokens.npy",
+  "panel_sha256": "bfcf760eb6fda2350aaebcd959626d5c9be175600af06a2609de68c465be5708",
+  "teacher_source_linear_weight_storage_dtypes": {
+    "torch.bfloat16": 498
+  },
+  "candidate_source_linear_weight_storage_dtypes": {
+    "torch.float16": 415,
+    "torch.bfloat16": 83
+  },
+  "teacher_loaded_text_linears": {
+    "actual_weight_dtypes": {
+      "torch.float16": 31123
+    },
+    "actual_quant_formats": {
+      "unquantized": 31123
+    }
+  },
+  "candidate_loaded_text_linears": {
+    "actual_weight_dtypes": {
+      "torch.float16": 403
+    },
+    "actual_quant_formats": {
+      "unquantized": 403,
+      "exl3": 30720
+    }
+  },
+  "precision_note": "BF16 source storage and the actual engine runtime linear dtype are recorded separately.",
+  "stride": 4,
+  "windows": 25,
+  "ctx": 2048,
+  "stored_logprobs_dtype": "float16",
+  "topk_definition": "teacher/candidate argmax membership in the other's top-k set",
+  "perplexity_definition": "exp(mean negative log-probability of the actual next panel token)"
+}

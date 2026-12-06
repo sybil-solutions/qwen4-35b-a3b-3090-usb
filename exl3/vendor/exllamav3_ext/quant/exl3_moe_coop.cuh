@@ -15,7 +15,11 @@
 #define MOE_COOP_ACT_SILU_OAI 3
 
 #define MOE_COOP_THREADS 512
+#ifndef MOE_COOP_WNT_OVERRIDE           // q4speed: MOE_COOP_WNT_OVERRIDE=1/4 (the same sums per column, other block widths)
 #define MOE_COOP_WNT 2                  // adjacent 16-column tiles per warp (32-column groups per block)
+#else
+#define MOE_COOP_WNT MOE_COOP_WNT_OVERRIDE
+#endif
 #define MOE_COOP_COLS (MOE_COOP_WNT * 16)
 
 struct MoeCoopParams

@@ -1,0 +1,1387 @@
+diff --git a/include/strata/core/mtp.hpp b/include/strata/core/mtp.hpp
+index c96783d..742cf5e 100644
+--- a/include/strata/core/mtp.hpp
++++ b/include/strata/core/mtp.hpp
+@@ -48,6 +48,18 @@ public:
+     void set_prompt_len(int64_t n) { prompt_len_ = n; }
+     /// At most this many drafts per round (below max_t - 1): a window longer than the MTP's comes from elsewhere.
+     void set_max_drafts(int k) { max_drafts_ = k; }
++    // q4speed STRATA_DCHAIN: one draft step whose inputs the verifier's dchain_stage writes on the device
++    bool dchain_ready(int T) const;
++    bool dchain_launch(int T, std::string& err);
++    bool dchain_finish(int T, const int32_t* tokens, int a, int32_t* drafts, float* probs, std::string& err,
++                       bool given = false, int32_t d_given = 0, float p_given = 0.0f);
++    int32_t* dchain_tok() const { return m_tok_; }
++    int32_t* dchain_step() const { return m_step_; }
++    int32_t* dchain_pos() const { return m_pos_; }
++    int32_t* dchain_row() const { return m_row_; }
++    int dchain_max_t() const { return max_t_; }
++    const int32_t* dchain_out_dev() const { return m_out_; }
++    const float* dchain_prob_dev() const { return m_prob_; }
+     /// --mtp-hnorm stream (opt-in; before the first draft or prefill): pre_fc_norm_hidden normalizes each
+     /// hyper-connection stream on its own, as llama.cpp's qwen4exp MTP graph does, instead of one RMS over all four.
+     void set_hnorm_per_stream(bool on) { hnorm_stream_ = on; }
+@@ -245,6 +257,10 @@ private:
+     int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
+     int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
+     int32_t *h_out_ = nullptr, *m_out_ = nullptr;
++    void* pack_h_ = nullptr;   // STRATA_TGCU_PACK: the seven small mapped buffers below in one block
++    bool pack_managed_ = false; size_t pack_in_n_ = 0, pack_out_off_ = 0, pack_out_n_ = 0;   // STRATA_TGCU_PACK=2: pushed / pulled by hand
++    void pk_push() const;   // STRATA_TGCU_PACK=2: the inputs (tok .. force) as one write before a launch
++    void pk_pull() const;   // STRATA_TGCU_PACK=2: out + prob as one read after a sync
+     float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+     // the draft head: the main head's rows for a token subset (rt/draft_vocab.bin), or the whole head
+     uint8_t* dhead_ = nullptr;
+diff --git a/include/strata/core/verify.hpp b/include/strata/core/verify.hpp
+index c706231..fcc634d 100644
+--- a/include/strata/core/verify.hpp
++++ b/include/strata/core/verify.hpp
+@@ -31,6 +31,8 @@
+ #include <cuda_runtime.h>
+ 
+ #include <atomic>
++#include <cstring>
++#include <functional>
+ #include <chrono>
+ #include <map>
+ #include <cstdint>
+@@ -140,6 +142,21 @@ public:
+ 
+     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.
+     bool commit(int n_keep, std::string& err);
++    // q4speed STRATA_DCHAIN: run() calls pre_sync_hook (once, then clears it) after the window's launches and before its
++    // sync, so the commit and the next draft ride the same wait; dchain_launch queues the device staging + the commit
++    // graph (no host push), dchain_a is the device's accepted count, commit_book the host side of commit().
++    std::function<bool(std::string&)> pre_sync_hook;
++    bool dchain_launch(int32_t* dtok, int32_t* dstep, int32_t* dpos, int NH, int32_t* drow, int dmax_t, std::string& err);
++    int dchain_a() const { return ((volatile int32_t*) h_out_)[max_t_]; }
++    void commit_book(int n_keep);
++    // STRATA_DCHAIN=2: the next window (T rows at pos0 + a + 1) staged and launched behind this one's draft; this
++    // window's run() then polls the result block instead of syncing.  prelaunched(): the next run() finds its graph
++    // running (waiting at layer 1 for the n-gram rows); dchain_drain releases and finishes an unused one.
++    bool dchain_prelaunch(const int32_t* dout, const float* dprob, std::string& err);
++    bool prelaunched() const { return pl_live_; }
++    bool dchain_drain(std::string& err);
++    int32_t dchain_draft() const { return ((volatile int32_t*) h_out_)[max_t_ + 1]; }
++    float dchain_prob() const { int32_t b = ((volatile int32_t*) h_out_)[max_t_ + 2]; float f; std::memcpy(&f, &b, 4); return f; }
+ 
+     // ================================ SEVERAL SEQUENCES IN ONE WINDOW ================================
+     //
+@@ -432,6 +449,9 @@ private:
+     uint32_t* h_flag_ = nullptr; uint32_t* m_flag_ = nullptr;
+     uint32_t* h_flagA_ = nullptr; uint32_t* m_flagA_ = nullptr;  // the GPU plan is in place
+     uint32_t* h_flagB_ = nullptr; uint32_t* m_flagB_ = nullptr;  // the PCIe share's DMA copies have landed
++    bool pl_live_ = false, pl_wait_ = false, pl_armed_ = false; int pl_T_ = 0; int64_t pl_base_ = 0;
++    uint32_t pl_seq_ = 0; float* pl_hist_bak_ = nullptr; bool pl_go_done_ = false;
++    void* pack_h_ = nullptr; size_t pack_push_n_ = 0;            // STRATA_TGCU_PACK: the per-window inputs in one mapped block
+     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
+     bool commit_pending_ = false;
+     cudaStream_t copy_ = nullptr;                                 // the copy engine's stream (DMA of missed experts)
+diff --git a/include/strata/kernels/verify_kernels.hpp b/include/strata/kernels/verify_kernels.hpp
+index 777f12f..0b693d0 100644
+--- a/include/strata/kernels/verify_kernels.hpp
++++ b/include/strata/kernels/verify_kernels.hpp
+@@ -58,6 +58,19 @@ void copy_rows_strided(float* dst, const float* src, int64_t rows, int64_t w, in
+ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
+                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);
++/// q4speed STRATA_DCHAIN: after a verify window, on the device: the accepted count a (the window's tokens against the
++/// outputs, the host's exact-match rule), the commit counts (vcommit, as Verifier::commit writes them), the drafter's
++/// inputs (as MtpDrafter::draft writes them for one draft step: tokens = outputs, rows 0..T-1 at pos0 + t, row
++/// 2 * dmax_t - 1 at pos0 + a, row = {a, 0}) and a itself at vout[vmax_t].
++void dchain_stage(const int32_t* vtok, int32_t* vout, int T, long long pos0, int vmax_t, int32_t* vcommit, int32_t* dtok,
++                  int32_t* dstep, int32_t* dpos, int NH, int32_t* drow, int dmax_t, void* stream);
++/// q4speed STRATA_DCHAIN=2: the NEXT window's verify inputs on the device, after this window's dchain_stage and draft:
++/// tokens {out[a], draft}, the steps and positions of pos0 + a + 1 (as stage_inputs writes them), the handshake words
++/// zeroed; and this window's result block in vout: [vmax_t-1] plan_err, [vmax_t] a (dchain_stage), [vmax_t+1] the draft,
++/// [vmax_t+2] its probability (bits); res_seq last, in plan_err[1] (the host polls it; read before the rest).
++void dchain_vstage(int32_t* vtok, int32_t* vstep, int32_t* vpos, int NH, int NKV, int IQ, int vmax_t, int32_t* vout,
++                   const int32_t* dout, const float* dprob, long long pos0, int T, int idx_block, int wmax, uint32_t* seq,
++                   uint32_t* flag, uint32_t* flagA, uint32_t* flagB, uint32_t* plan_err, uint32_t res_seq, void* stream);
+ /// wait_flag_ge that also returns when *skip == value (device memory).
+ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream);
+ /// copy_i32_from_mapped unless *skip == value.
+diff --git a/src/core/mtp.cpp b/src/core/mtp.cpp
+index 9c72d8b..ce10578 100644
+--- a/src/core/mtp.cpp
++++ b/src/core/mtp.cpp
+@@ -8,6 +8,7 @@
+ #include "strata/core/peer_experts.hpp"
+ #include "strata/core/exl3_gpu.hpp"
+ #include "strata/platform/memory.hpp"
++#include "strata/platform/tgcu.hpp"
+ #include "strata/kernels/bf16_gemv.hpp"
+ #include "strata/kernels/cpu/expert.hpp"
+ #include "strata/kernels/elementwise.hpp"
+@@ -159,6 +160,10 @@ MtpDrafter::~MtpDrafter() {
+     if (owns_draft_head_ && dvocab_) cudaFree(dvocab_);
+     if (ev_chain_) cudaEventDestroy(ev_chain_);
+     for (cudaEvent_t e : ev_step_) if (e) cudaEventDestroy(e);
++    if (pack_h_) {   // STRATA_TGCU_PACK: one block holds the seven
++        h_tok_ = nullptr; h_step_ = nullptr; h_pos_ = nullptr; h_row_ = nullptr; h_out_ = nullptr; h_prob_ = nullptr; h_force_ = nullptr;
++        cudaFreeHost(pack_h_);
++    }
+     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
+     for (void* h : hosts) if (h) cudaFreeHost(h);
+ }
+@@ -394,7 +399,38 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
+     const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+-    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
++    // STRATA_TGCU_PACK=1 (q4speed, tgcu): the seven in ONE mapped block (an auto-synced region): the shim pushes the
++    // host's changes before a launch as one write and pulls the block as one read, instead of one USB transfer each
++    static const int pack_env = [] { const char* v = std::getenv("STRATA_TGCU_PACK"); return v != nullptr ? std::atoi(v) : 0; }();
++    bool ok = true;
++    if (pack_env) {
++        const size_t psz[7] = {(size_t) (T * 4 + 64), (size_t) (R2 * 4 * 4 + 64), (size_t) (R2 * NH * 4 + 64), 64,
++                               force_on_ ? (size_t) 64 : 0, (size_t) (T * 4 + 64), (size_t) (T * 4 + 64)};
++        size_t poff[7], ptot = 0;
++        for (int i = 0; i < 7; ++i) { poff[i] = ptot; ptot += (psz[i] + 63) & ~(size_t) 63; }
++        void* hb = nullptr; void* db = nullptr;
++        ok = mapped(ptot, &hb, &db);
++        if (ok) {
++            pack_h_ = hb;
++            void** hp[7] = {(void**) &h_tok_, (void**) &h_step_, (void**) &h_pos_, (void**) &h_row_, (void**) &h_force_,
++                            (void**) &h_out_, (void**) &h_prob_};
++            void** dp[7] = {(void**) &m_tok_, (void**) &m_step_, (void**) &m_pos_, (void**) &m_row_, (void**) &m_force_,
++                            (void**) &m_out_, (void**) &m_prob_};
++            if (pack_env >= 2) {   // managed: this file pushes and pulls the block itself
++                pack_managed_ = true;
++                pack_in_n_ = poff[5];
++                pack_out_off_ = poff[5];
++                pack_out_n_ = ptot - poff[5];
++                strata::tgcu::manage(hb);
++            }
++            for (int i = 0; i < 7; ++i) {
++                if (psz[i] == 0) continue;
++                *hp[i] = (char*) hb + poff[i];
++                *dp[i] = (char*) db + poff[i];
++            }
++        }
++    } else
++    ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
+               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
+               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
+               mapped(64, (void**) &h_row_, (void**) &m_row_) &&
+@@ -1317,6 +1353,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
+             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
+             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
+         }
++        pk_push();
+         if (cudaMemcpyAsync(Rin_, R_rows + (size_t) c * HCN, (size_t) T * HCN * sizeof(float), cudaMemcpyDeviceToDevice,
+                             cs_) != cudaSuccess ||
+             cudaGraphLaunch(prefill_exec_[T], cs_) != cudaSuccess ||
+@@ -1378,7 +1415,25 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+     };
+ 
+     int n = 0;
+-    if (min_p <= 0.0f && max_steps > 0) {
++    pk_push();
++    if (pack_managed_ && min_p <= 0.0f && max_steps > 0) {   // STRATA_TGCU_PACK=2: launch all, one sync, one pull
++        bool ok = cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) == cudaSuccess;
++        for (int j = 1; ok && j < max_steps; ++j) ok = cudaGraphLaunch(cp ? step_exec_c_[j] : step_exec_[j], cs_) == cudaSuccess;
++        if (!ok) { err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
++        (void) cudaStreamQuery(cs_);
++        prefetch_ple(tokens[a]);
++        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
++            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
++            return false;
++        }
++        pk_pull();
++        for (int j = 0; j < max_steps; ++j) {
++            drafts[j] = ((volatile int32_t*) h_out_)[j];
++            if (probs) probs[j] = ((volatile float*) h_prob_)[j];
++            prefetch_ple(drafts[j]);
++        }
++        n = max_steps;
++    } else if (min_p <= 0.0f && max_steps > 0) {
+         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
+             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+             return false;
+@@ -1420,6 +1475,11 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+         (void) cudaStreamQuery(cs_);
+         prefetch_ple(tokens[a]);
+         auto wait_step = [&](int j) {
++            if (pack_managed_) {   // STRATA_TGCU_PACK=2: the step's outputs after a sync
++                (void) cudaStreamSynchronize(cs_);
++                pk_pull();
++                return;
++            }
+             uint32_t spins = 0;
+             while (((volatile int32_t*) h_out_)[j] < 0) {
+ #if defined(_WIN32) || defined(__x86_64__)
+@@ -1459,6 +1519,60 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t*
+     return true;
+ }
+ 
++bool MtpDrafter::dchain_ready(int T) const {
++    const int max_steps = std::min(max_t_ - 1, max_drafts_);
++    return pack_managed_ && mtp_catchup_all() && !coupled_active_ && !chain_live_ && max_steps == 1 && T >= 2 &&
++           T <= max_t_ && round_exec_[T] != nullptr;
++}
++
++bool MtpDrafter::dchain_launch(int T, std::string& err) {
++    const OnDevice on_device(device_);
++    if (!stage_source_R(T, err)) return false;
++    if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess) {
++        err = std::string("mtp dchain: ") + cudaGetErrorString(cudaGetLastError());
++        return false;
++    }
++    return true;
++}
++
++bool MtpDrafter::dchain_finish(int T, const int32_t* tokens, int a, int32_t* drafts, float* probs, std::string& err,
++                               bool given, int32_t d_given, float p_given) {
++    (void) err;
++    const Clock::time_point t0 = Clock::now();
++    if (given) {   // STRATA_DCHAIN=2: the verifier's result block carried them
++        drafts[0] = d_given;
++        if (probs) probs[0] = p_given;
++    } else {
++    pk_pull();
++    drafts[0] = ((volatile int32_t*) h_out_)[0];
++    if (probs) probs[0] = ((volatile float*) h_prob_)[0];
++    }
++    for (int j = 1; j < max_t_ - 1; ++j) { drafts[j] = 0; if (probs) probs[j] = 0.0f; }
++    for (int t = 0; t < T; ++t) h_tok_[t] = tokens[t];   // the host copy as draft() leaves it
++    h_row_[0] = a;
++    SessionState* const pss = ple_ss_ ? ple_ss_ : ss_;
++    if (pss != nullptr && pss->ple.ready() && pss->ple.table != nullptr) {
++        int32_t prev[2] = {pss->ple_prev[0], pss->ple_prev[1]};
++        for (int32_t tok : {tokens[a], drafts[0]}) {
++            uint32_t rows16[strata::kernels::PLE_N_HEADS];
++            strata::kernels::ngram_rows(&tok, prev, 1, pss->ple.consts, rows16);
++            prev[0] = prev[1];
++            prev[1] = tok;
++            pss->ple.table->prefetch_rows(rows16);
++        }
++    }
++    ms_draft += ms_since(t0);
++    ++rounds;
++    return true;
++}
++
++void MtpDrafter::pk_push() const {
++    if (pack_managed_) strata::tgcu::push(pack_h_, pack_in_n_);
++}
++void MtpDrafter::pk_pull() const {
++    if (pack_managed_) strata::tgcu::pull((char*) pack_h_ + pack_out_off_, pack_out_n_);
++}
++
+ bool MtpDrafter::stage_source_R(int T, std::string& err) {
+     if (src_R_ == nullptr || src_R_ == window_R_) return true;
+     if (cudaMemcpyAsync((void*) window_R_, src_R_, (size_t) T * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
+@@ -1522,6 +1636,7 @@ bool MtpDrafter::chain_launch(int T, const int32_t* tokens, int64_t p, int a, co
+     std::atomic_thread_fence(std::memory_order_seq_cst);
+     if (!stage_source_R(T, err)) return false;
+     chain_early_ = std::max(0, std::min(n_early, n_out));
++    pk_push();
+     bool ok = cudaGraphLaunch(round_exec_[T], cs_) == cudaSuccess;
+     if (ok && chain_early_ >= 1) ok = cudaEventRecord(ev_step_[0], cs_) == cudaSuccess;
+     for (int j = 1; ok && j < n_out; ++j) {
+@@ -1548,6 +1663,7 @@ int MtpDrafter::chain_outputs_ready(std::string& err) {
+         const cudaError_t q = cudaEventQuery(ev_step_[steps_seen_]);
+         if (q == cudaErrorNotReady) break;
+         if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
++        pk_pull();
+         chain_tok_[steps_seen_] = ((volatile int32_t*) h_out_)[steps_seen_];
+         chain_prob_[steps_seen_] = ((volatile float*) h_prob_)[steps_seen_];
+         ++steps_seen_;
+@@ -1562,6 +1678,7 @@ int MtpDrafter::chain_poll(std::string& err) {
+     if (q == cudaErrorNotReady) return 0;
+     chain_live_ = false;
+     if (q != cudaSuccess) { err = std::string("mtp chain: ") + cudaGetErrorString(q); return -1; }
++    pk_pull();
+     for (int j = 0; j < chain_n_; ++j) {
+         chain_tok_[j] = ((volatile int32_t*) h_out_)[j];
+         chain_prob_[j] = ((volatile float*) h_prob_)[j];
+diff --git a/src/core/native_dense.cpp b/src/core/native_dense.cpp
+index e0775a6..8c46d77 100644
+--- a/src/core/native_dense.cpp
++++ b/src/core/native_dense.cpp
+@@ -86,6 +86,12 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
+     }
+     return out;
+ }
++// 2026-12-06 (STRATA_NATIVE_OVER16=1): a native GGUF matrix may replace an exact 16-bit canonical one. The canonical
++// copy is then not loaded (served_names), so canonical_of() is false and the decode/verify paths take native_mmvq.
++bool over16_ok(const WeightRef& ref) {
++    static const bool on = [] { const char* v = std::getenv("STRATA_NATIVE_OVER16"); return v != nullptr && v[0] == '1'; }();
++    return on && (ref.kind == WeightKind::F16InF32 || ref.kind == WeightKind::Bf16InF32);
++}
+ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
+     const auto& name = tensor.name;
+     if (name.rfind("blk.", 0) != 0) return false;
+@@ -155,7 +161,7 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
+                 const auto& ref = found->second;
+                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
+-                if (!ref.quantized() || tensor.shape.size() != 2 ||
++                if ((!ref.quantized() && !over16_ok(ref)) || tensor.shape.size() != 2 ||
+                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
+                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
+                     err = "native dense: incompatible matrix " + tensor.name;
+@@ -281,7 +287,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
+                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
+                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
+-                if (!ref.quantized() || tensor.shape.size() != 2 ||
++                if ((!ref.quantized() && !over16_ok(ref)) || tensor.shape.size() != 2 ||
+                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
+                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
+                     err = "native dense: incompatible matrix " + tensor.name; return false;
+diff --git a/src/core/verify.cpp b/src/core/verify.cpp
+index 807e774..3310a6f 100644
+--- a/src/core/verify.cpp
++++ b/src/core/verify.cpp
+@@ -442,6 +442,11 @@ Verifier::~Verifier() {
+     for (cudaEvent_t e : df_join_)
+         if (e) cudaEventDestroy(e);
+     if (arena_) cudaFree(arena_);
++    if (pack_h_) {   // STRATA_TGCU_PACK: one block holds these ten
++        h_tok_ = nullptr; h_step_ = nullptr; h_pos_ = nullptr; h_commit_ = nullptr; h_seq_ = nullptr; h_flag_ = nullptr;
++        h_flagA_ = nullptr; h_flagB_ = nullptr; h_plan_err_ = nullptr; h_out_ = nullptr;
++        cudaFreeHost(pack_h_);
++    }
+     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_yred_};
+     for (void* h : hosts)
+@@ -518,20 +523,48 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD);
+ 
+     // ---- mapped staging
+-    bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+-              mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
+-              mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
+-              mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
++    // STRATA_TGCU_PACK=1 (q4speed, tgcu): the window's small inputs (tok | step | pos | commit | seq | flag | flagA | flagB
++    // | plan_err) and the argmax row (out) in ONE mapped block, so the push before every launch is one USB write instead of
++    // nine (each ~150 us over the Chestnut bridge).  Every pointer stays its own region for the other pushes and pulls.
++    static const bool pack_env = [] { const char* v = std::getenv("STRATA_TGCU_PACK"); return v != nullptr && std::atoi(v) != 0; }();
++    bool ok = true;
++    if (pack_env) {
++        const size_t psz[10] = {(size_t) (T * 4), (size_t) (T * strata::kernels::kStepCount * 4), (size_t) (T * (NH + NKV + IQ) * 4),
++                                (size_t) ((2 + T) * 4 + 16), 64, 64, 64, 64, 64, (size_t) (T * 4 + 16)};
++        size_t poff[10], ptot = 0;
++        for (int i = 0; i < 10; ++i) { poff[i] = ptot; ptot += (psz[i] + 63) & ~(size_t) 63; }
++        void* hb = nullptr; void* db = nullptr;
++        ok = mapped(ptot, &hb, &db);
++        if (ok) {
++            pack_h_ = hb;
++            pack_push_n_ = poff[9];   // everything before out
++            void** hp[10] = {(void**) &h_tok_, (void**) &h_step_, (void**) &h_pos_, (void**) &h_commit_, (void**) &h_seq_,
++                             (void**) &h_flag_, (void**) &h_flagA_, (void**) &h_flagB_, (void**) &h_plan_err_, (void**) &h_out_};
++            void** dp[10] = {(void**) &m_tok_, (void**) &m_step_, (void**) &m_pos_, (void**) &m_commit_, (void**) &m_seq_,
++                             (void**) &m_flag_, (void**) &m_flagA_, (void**) &m_flagB_, (void**) &m_plan_err_, (void**) &m_out_};
++            for (int i = 0; i < 10; ++i) {
++                *hp[i] = (char*) hb + poff[i];
++                *dp[i] = (char*) db + poff[i];
++                tgcu_sizes()[*hp[i]] = psz[i];
++            }
++        }
++    } else {
++        ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
++             mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
++             mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
++             mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
++             mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
++             mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
++             mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
++             mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
++             mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
++             mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_);
++    }
++    ok = ok &&
+               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
+-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
+               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
+               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
+-              mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
+-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
+-              mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
+-              mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+-              mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
+               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_) &&
+               mapped(T * N * 4, (void**) &h_yred_, (void**) &m_yred_);
+     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+@@ -2114,7 +2147,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     if (!capture(T, err) || !capture_commit(err)) return false;
+     VDBG("captured; staging\n");
+     const Clock::time_point t0 = Clock::now();
+-    if (!staged_) stage_inputs(T, tokens, pos0);
++    const bool pre = pl_live_;   // STRATA_DCHAIN=2: this window's inputs and graph are already on the card
++    if (pre) {
++        pl_live_ = false;
++        if (T != pl_T_ || (pos0 != pl_base_ + 1 && pos0 != pl_base_ + 2)) {
++            err = "verify: dchain: the pre-launched window does not match (T " + std::to_string(T) + " pos0 " +
++                  std::to_string(pos0) + ")";
++            return false;
++        }
++        last_t_ = T;
++        last_pos0_ = pos0;
++        for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
++        staged_ = false;
++    } else if (!staged_) stage_inputs(T, tokens, pos0);
+     staged_ = false;
+     const bool do_ple = ss.ple.ready() && ple_stage();
+     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
+@@ -2133,14 +2178,29 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     ms_host += ms_since(t0);
+     VDBG("staged; launching\n");
+     if ((ar_on() || mixed_on()) && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
++    if (pre) {}
++    else if (pack_h_) strata::tgcu::push(pack_h_, pack_push_n_);   // STRATA_TGCU_PACK: the nine below as one write
++    else
+     for (const void* p : {(const void*) h_tok_, (const void*) h_step_, (const void*) h_pos_, (const void*) h_commit_, (const void*) h_seq_,
+                           (const void*) h_flag_, (const void*) h_flagA_, (const void*) h_flagB_, (const void*) h_plan_err_})
+         tgcu_push_all(p);   // tgcu: stage_inputs wrote these on the host
+-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
++    // STRATA_PLE_PRE=1 (q4speed, tgcu, all-resident graph): the n-gram rows + flag 1 as ONE copy-engine job queued now,
++    // gated on a sentinel the payload carries; after the SSD gather only the bulk OUT goes (no submit, no CE wait, no
++    // separate flag write) while the GPU runs layer 0.  Nothing else may use the copy engine between here and the go.
++    static const bool ple_pre_env = [] { const char* v = std::getenv("STRATA_PLE_PRE"); return v != nullptr && std::atoi(v) != 0; }();
++    bool ple_armed = pre && pl_armed_;
++    if (!pre && ple_pre_env && ar_on() && do_ple && g_test_stall <= 0) {
++        void* ps[2] = {(void*) h_ple_, (void*) h_flag_};
++        const size_t ns[2] = {(size_t) T * g.n_embd * sizeof(float), 4};
++        ple_armed = strata::tgcu::hs_push_pre(ps, ns, 2) == 0;
++    }
++    const cudaError_t le = pre ? cudaSuccess : cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+     trace_ev("LAUNCHED", -1, -1, (int64_t) le);
+     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+-    (void) cudaStreamQuery(cs_);
++    if (!pre) (void) cudaStreamQuery(cs_);
+     VDBG("launched\n");
++    const bool pre_go = pre && pl_go_done_;   // STRATA_DCHAIN_EARLYGO: the previous window's poll released this one
++    pl_go_done_ = false;
+     volatile uint32_t* const seq = h_seq_;
+     volatile uint32_t* const flag = h_flag_;
+     const int G = groups_[T] > 0 ? groups_[T] : 1;
+@@ -2163,14 +2223,24 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         strata::tgcu::push(h_flag_, 4);
+     }
+     if (ar_on() && !test_stall) {
+-        if (do_ple) {
++        if (pre_go) {
++        } else if (do_ple) {
+             const Clock::time_point tp = Clock::now();
+-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
++            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
++                if (ple_armed) { *flag = 1; (void) strata::tgcu::hs_push_go(); }   // never leave the copy engine gated
++                return false;
++            }
+             std::atomic_thread_fence(std::memory_order_seq_cst);
+             _mm_sfence();
++            if (ple_armed) {   // STRATA_PLE_PRE: rows + flag in the armed job
++                *flag = 1;
++                std::atomic_thread_fence(std::memory_order_seq_cst);
++                (void) strata::tgcu::hs_push_go();
++            } else {
+             strata::tgcu::push(h_ple_, (size_t) T * g.n_embd * sizeof(float));
+             *flag = 1;
+             strata::tgcu::push(h_flag_, 4);
++            }
+             ms_host += ms_since(tp);
+         } else {
+             *flag = 1;
+@@ -2409,16 +2479,102 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+     }
+     }
+     // (#646 staged the next stage's inputs here; 0.1.39b keeps the layer split's order: each stage stages its own)
++    // STRATA_SAMPLE_EARLY=1 (q4speed, tgcu): a sampled or penalized window's head sampling queued now, behind the graph
++    // on the same stream, instead of after a sync of its own: the same kernels with the same parameters (row t's draw
++    // is Philox(seed, pos0 + t)), one sync and one USB round trip fewer.  Not the STRATA_SPEC_PROB judge (it uploads).
++    static const bool sample_early_env = [] { const char* v = std::getenv("STRATA_SAMPLE_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
++    bool sampled_early = false;
++    {
++        const bool sampled0 = !sampling_.greedy && sampling_.temperature > 0.0f;
++        const bool judge = sampled0 && spec_q_ != nullptr && spec_nq_ > 0 && T > 1 && T <= kVerifyMaxT;
++        if (sample_early_env && le_ >= g.n_layers && head_sampling_ && (sampled0 || hist_d_ != nullptr) && !judge) {
++            SamplerParams sp = sampling_;
++            sp.counter = (uint64_t) pos0;
++            sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
++            sampled_early = true;
++        }
++    }
++    if (pre_sync_hook) {   // q4speed STRATA_DCHAIN: the commit + next draft queued behind the window, one sync for all
++        auto hook = std::move(pre_sync_hook);
++        pre_sync_hook = nullptr;
++        if (!hook(err)) return false;
++    }
+     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
+     // #267: a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall
+     // watchdog then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no
+     // spin kernel outlives the process - the case that left Windows GPUs "lost" until a power cycle.  The wait
+     // itself stays a blocking sync: a cudaStreamQuery poll here cost IQ3_S ~3% decode (a core calling the driver
+     // beside the expert workers).
++    cudaError_t se = cudaSuccess;
++    const bool polled = pl_wait_;
++    if (polled) {   // STRATA_DCHAIN=2: the next window runs behind this one; its staging wrote this one's results last
++        pl_wait_ = false;
++        const size_t span = (size_t) ((char*) h_out_ - (char*) h_plan_err_) + (size_t) (max_t_ + 4) * 4;
++        const Clock::time_point w0 = Clock::now();
++        for (;;) {
++            strata::tgcu::pull(h_plan_err_, span);
++            if (((volatile uint32_t*) h_plan_err_)[1] == pl_seq_) break;   // the span's first words: read before the results
++            if (Clock::now() - w0 > std::chrono::seconds(20)) {
++                err = "verify: dchain: the window's results never arrived" + released_note(release_gpu_waits(5000));
++                return false;
++            }
++        }
++        *(volatile uint32_t*) h_plan_err_ = (uint32_t) ((volatile int32_t*) h_out_)[max_t_ - 1];
++        // STRATA_DCHAIN_EARLYGO=1: the next window (waiting at layer 1) gets its n-gram rows now, before this call returns
++        // to the decode loop: its tokens {out[a], draft} and the history after this window's commit are known here
++        static const bool early_go = [] { const char* v = std::getenv("STRATA_DCHAIN_EARLYGO"); return v != nullptr && std::atoi(v) != 0; }();
++        if (early_go && pl_live_ && ar_on() && *(volatile uint32_t*) h_plan_err_ == 0) {
++            const volatile int32_t* ho = (const volatile int32_t*) h_out_;
++            int a_h = 0;
++            while (a_h < T - 1 && last_tokens_[a_h + 1] == ho[a_h]) ++a_h;
++            const int32_t nt[2] = {ho[a_h], ho[max_t_ + 1]};
++            bool ok = true;
++            if (do_ple) {
++                int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
++                for (int t = 0; t <= a_h; ++t) { prev[0] = prev[1]; prev[1] = last_tokens_[t]; }
++                uint32_t rows[2 * PLE_N_HEADS];
++                for (int t = 0; t < 2; ++t) {
++                    ngram_rows(&nt[t], prev, 1, ss.ple.consts, rows + t * PLE_N_HEADS);
++                    prev[0] = prev[1];
++                    prev[1] = nt[t];
++                }
++                std::string gerr;
++                ok = ss.ple.table->gather_batch(rows, 2, h_ple_, gerr);
++                std::atomic_thread_fence(std::memory_order_seq_cst);
++                _mm_sfence();
++            }
++            *(volatile uint32_t*) h_flag_ = 1;
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            if (pl_armed_) (void) strata::tgcu::hs_push_go();
++            else {
++                if (do_ple) strata::tgcu::push(h_ple_, (size_t) 2 * g.n_embd * sizeof(float));
++                strata::tgcu::push(h_flag_, 4);
++            }
++            pl_armed_ = false;
++            pl_go_done_ = true;
++            if (!ok) { err = "verify: dchain early go: the n-gram rows could not be read"; return false; }
++        }
++        // STRATA_DCHAIN_STATS=1: GPU-clock spans per window (stage k-1 -> end of verify k -> stage k), host poll count
++        static const bool dc_stats = std::getenv("STRATA_DCHAIN_STATS") != nullptr;
++        if (dc_stats) {
++            static uint32_t prev_stage = 0; static std::vector<double> sv, st, sw; static int npoll_acc = 0;
++            const uint32_t t_end = (uint32_t) ((volatile int32_t*) h_out_)[max_t_ + 3];
++            const uint32_t t_stage = ((volatile uint32_t*) h_plan_err_)[2];
++            if (prev_stage != 0) { sv.push_back((double) (uint32_t) (t_end - prev_stage) / 1e6); st.push_back((double) (uint32_t) (t_stage - t_end) / 1e6); sw.push_back((double) (uint32_t) (t_stage - prev_stage) / 1e6); }
++            prev_stage = t_stage; (void) npoll_acc;
++            if (sv.size() >= 300) {
++                auto med = [](std::vector<double> v, double q) { std::sort(v.begin(), v.end()); return v[(size_t) (q * (v.size() - 1))]; };
++                std::fprintf(stderr, "strata dchain stats (ms, p10/p50/p90): stage->end of verify %.2f/%.2f/%.2f | end->next stage (commit+draft) %.2f/%.2f/%.2f | stage->stage %.2f/%.2f/%.2f\n",
++                             med(sv, .1), med(sv, .5), med(sv, .9), med(st, .1), med(st, .5), med(st, .9), med(sw, .1), med(sw, .5), med(sw, .9));
++                sv.clear(); st.clear(); sw.clear();
++            }
++        }
++    } else {
+     trace_ev("SYNC", -1, -1, 0);
+-    const cudaError_t se = cudaStreamSynchronize(cs_);
++    se = cudaStreamSynchronize(cs_);
+     trace_ev("SYNCED", -1, -1, (int64_t) se);
+     tgcu_pull_all(h_plan_err_);
++    }
+     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+     if ((ar_on() || mixed_on()) && h_plan_err_ != nullptr && *(volatile uint32_t*) h_plan_err_ != 0) {   // #871: refresh_ar saw the table whole
+         *(volatile uint32_t*) h_plan_err_ = 0;
+@@ -2441,7 +2597,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+         return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
+     }
+     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+-    if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
++    if (sampled_early) { spec_q_ = nullptr; spec_nq_ = 0; }
++    else if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
+         SamplerParams sp = sampling_;
+         sp.counter = (uint64_t) pos0;
+         // STRATA_SPEC_PROB: the drafter's q lists for this window, judged by rejection sampling (spec_prob.hpp)
+@@ -2473,7 +2630,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
+             return false;
+         }
+     }
+-    tgcu_pull_all(h_out_);   // tgcu: the window's argmaxes
++    if (!polled) tgcu_pull_all(h_out_);   // tgcu: the window's argmaxes
+     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+     if (static const bool dbg = std::getenv("STRATA_DBG_NAN") != nullptr; dbg) {   // debug: the first non-finite head
+         static bool reported = false;
+@@ -2664,6 +2821,104 @@ bool Verifier::commit(int n_keep, std::string& err) {
+     return next_ == nullptr || next_->commit(n_keep, err);
+ }
+ 
++bool Verifier::dchain_launch(int32_t* dtok, int32_t* dstep, int32_t* dpos, int NH, int32_t* drow, int dmax_t,
++                             std::string& err) {
++    if (last_t_ < 2 || next_ != nullptr || commit_exec_ == nullptr) { err = "verify: dchain: unsupported window"; return false; }
++    try {
++        strata::kernels::dchain_stage(m_tok_, m_out_, last_t_, (long long) last_pos0_, max_t_, m_commit_, dtok, dstep, dpos,
++                                      NH, drow, dmax_t, cs_);
++    } catch (const std::exception& e) {
++        err = std::string("verify: dchain: ") + e.what();
++        return false;
++    }
++    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
++    if (le != cudaSuccess) { err = std::string("verify: dchain commit launch: ") + cudaGetErrorString(le); return false; }
++    return true;
++}
++
++bool Verifier::dchain_prelaunch(const int32_t* dout, const float* dprob, std::string& err) {
++    using namespace strata::kernels;
++    const ModelGeometry& g = *g_;
++    SessionState& ss = *ss_;
++    const int T = last_t_;
++    if (T != 2 || T >= max_t_ || pl_live_) { err = "verify: dchain prelaunch: unsupported window"; return false; }
++    const QsaShapes s = shapes_of(g);
++    const bool do_ple = ss.ple.ready() && ple_stage();
++    const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
++    if (do_ple && pl_hist_bak_ == nullptr && cudaMalloc((void**) &pl_hist_bak_, (size_t) HS * sizeof(float)) != cudaSuccess) {
++        pl_hist_bak_ = nullptr;
++        err = "verify: dchain prelaunch: no VRAM for the history backup";
++        return false;
++    }
++    ++pl_seq_;
++    try {
++        dchain_vstage(m_tok_, m_step_, m_pos_, (int) g.n_head, (int) g.n_head_kv, (int) g.idx_q_heads, max_t_, m_out_, dout,
++                      dprob, (long long) last_pos0_, T, (int) s.idx_block, (int) (s.idx_top_k + s.idx_block - 1), m_seq_,
++                      m_flag_, m_flagA_, m_flagB_, m_plan_err_, pl_seq_, cs_);
++    } catch (const std::exception& e) {
++        err = std::string("verify: dchain vstage: ") + e.what();
++        return false;
++    }
++    // the committed n-gram history, for dchain_drain (the verify pass advances it in place; only a commit restores it)
++    if (do_ple && cudaMemcpyAsync(pl_hist_bak_, ss.ple.hist, (size_t) HS * sizeof(float), cudaMemcpyDeviceToDevice, cs_) !=
++                      cudaSuccess) {
++        err = "verify: dchain prelaunch: history backup failed";
++        return false;
++    }
++    static const bool ple_pre_env = [] { const char* v = std::getenv("STRATA_PLE_PRE"); return v != nullptr && std::atoi(v) != 0; }();
++    pl_armed_ = false;
++    if (ple_pre_env && ar_on() && do_ple && g_test_stall <= 0) {
++        void* ps[2] = {(void*) h_ple_, (void*) h_flag_};
++        const size_t ns[2] = {(size_t) T * g.n_embd * sizeof(float), 4};
++        pl_armed_ = strata::tgcu::hs_push_pre(ps, ns, 2) == 0;
++    }
++    // q4speed STRATA_DIAG_NOPLEWAIT=1 (timing diagnostic only, WRONG output): the next window's layer-1 wait for the
++    // n-gram rows passes at once (flag preset on the card), so ms/window without that wait = the stall it costs
++    static const bool diag_noplewait = [] { const char* v = std::getenv("STRATA_DIAG_NOPLEWAIT"); return v != nullptr && std::atoi(v) != 0; }();
++    if (diag_noplewait) cudaMemsetAsync((void*) m_flag_, 1, 4, cs_);
++    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
++    if (le != cudaSuccess) { err = std::string("verify: dchain prelaunch: ") + cudaGetErrorString(le); return false; }
++    (void) cudaStreamQuery(cs_);
++    pl_live_ = true;
++    pl_wait_ = true;
++    pl_T_ = T;
++    pl_base_ = last_pos0_;
++    return true;
++}
++
++bool Verifier::dchain_drain(std::string& err) {
++    if (!pl_live_) return true;
++    const OnDevice on_device(device_);
++    pl_live_ = false;
++    pl_wait_ = false;
++    if (!pl_go_done_) {
++    *(volatile uint32_t*) h_flag_ = 1;   // release the window waiting at layer 1 (its n-gram rows: whatever is staged)
++    std::atomic_thread_fence(std::memory_order_seq_cst);
++    if (pl_armed_) (void) strata::tgcu::hs_push_go();
++    else strata::tgcu::push(h_flag_, 4);
++    }
++    pl_armed_ = false;
++    pl_go_done_ = false;
++    SessionState& ss = *ss_;
++    if (pl_hist_bak_ != nullptr && ss.ple.ready() && ple_stage() &&
++        cudaMemcpyAsync(ss.ple.hist, pl_hist_bak_, (size_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float),
++                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
++        err = "verify: dchain drain: history restore failed";
++        return false;
++    }
++    const cudaError_t se = cudaStreamSynchronize(cs_);
++    if (se != cudaSuccess) { err = std::string("verify: dchain drain: ") + cudaGetErrorString(se); return false; }
++    return true;
++}
++
++void Verifier::commit_book(int n_keep) {
++    if (ple_stage())
++        for (int t = 0; t < n_keep; ++t) {
++            ss_->ple_prev[0] = ss_->ple_prev[1];
++            ss_->ple_prev[1] = last_tokens_[t];
++        }
++}
++
+ bool Verifier::wait_commit(std::string& err) {
+     if (commit_pending_) {
+         const OnDevice on_device(device_);
+diff --git a/src/kernels/cuda/fused_gr.cu b/src/kernels/cuda/fused_gr.cu
+index a305e82..eb58777 100644
+--- a/src/kernels/cuda/fused_gr.cu
++++ b/src/kernels/cuda/fused_gr.cu
+@@ -374,6 +374,78 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
+ }
+ 
+ 
++// q4speed #71 (STRATA_HC_UP_PRE=1): gr_up_multi_kernel<T, true> with every load of the warp's 8 rows issued before the
++// first dot - the 8 w_up row chunks (one uint4 per lane each) and the lane's epilogue inputs (R, w_norm, rs, bo_prev,
++// inj_prev).  The multi kernel reads them row by row, and its R_out store (R_out == R) keeps the next row's R load
++// behind it, so each row paid a full DRAM latency.  Rows are distinct per warp and block, so no row reads another's
++// R_out.  Every dot, xor reduction, epilogue and the final mean are the multi kernel's, in its order: bitwise the same.
++template <int T>
++__global__ void __launch_bounds__(THREADS) gr_up_pre_kernel(GrMulti m) {
++    __shared__ __align__(16) float lo[T][LR];
++    __shared__ float g[T][HC][UPM_COLS];
++    constexpr int RPW = HC * UPM_COLS / WARPS;   // 8 rows per warp
++    static_assert(LR / 8 == 32, "one uint4 of w_up per lane and row");
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    const int d0 = blockIdx.x * UPM_COLS;
++    uint4 wraw[RPW];
++#pragma unroll
++    for (int j = 0; j < RPW; ++j) {
++        const int r = warp + j * WARPS;
++        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
++        wraw[j] = __ldg(reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR) + lane);
++    }
++    float rv[RPW], wn[RPW], rsc[RPW], bo[RPW], ip[RPW];
++    bool apply = false;
++#pragma unroll
++    for (int j = 0; j < RPW; ++j) { rv[j] = 0.0f; wn[j] = 0.0f; rsc[j] = 0.0f; bo[j] = 0.0f; ip[j] = 0.0f; }
++    if (lane < T) {
++        const FusedGrArgs& a = m.a[lane];
++        apply = a.apply;
++#pragma unroll
++        for (int j = 0; j < RPW; ++j) {
++            const int r = warp + j * WARPS;
++            const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
++            rv[j] = a.R[i];
++            wn[j] = a.w_norm[i];
++            rsc[j] = a.rs[c];
++            if (apply) { bo[j] = a.bo_prev[d0 + dd]; ip[j] = a.inj_prev[c]; }
++        }
++    }
++    for (int i = t; i < T * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
++    __syncthreads();
++#pragma unroll
++    for (int j = 0; j < RPW; ++j) {
++        const int r = warp + j * WARPS;
++        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
++        const Bf16x8 wa = unpack8(wraw[j]);
++        float mine = 0.0f;
++#pragma unroll
++        for (int k = 0; k < T; ++k) {
++            float acc = dot8u_ptr(wa, lo[k] + lane * 8);
++            acc = warp_sum(acc);
++            if (lane == k) mine = acc;
++        }
++        if (lane < T) {
++            float rvj = rv[j];
++            if (apply) {
++                rvj = fmaf(bo[j], 2.0f * sigmoidf_(ip[j] / (float) HC), rvj);
++                m.a[lane].R_out[i] = rvj;
++            }
++            const float x = rvj * wn[j] * rsc[j];
++            g[lane][c][dd] = x * sigmoidf_(mine);
++        }
++    }
++    __syncthreads();
++    for (int i = t; i < T * UPM_COLS; i += THREADS) {
++        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
++        float s = 0.0f;
++#pragma unroll
++        for (int c = 0; c < HC; ++c) s += g[k][c][col];
++        m.a[k].mixed[d0 + col] = s / (float) HC;
++    }
++    if (m.a[0].q8_mixed != nullptr) gr_q8_tail(m, d0);   // S26 STRATA_QFUSE
++}
++
+ // ================================ hc read v3 (opt-in: STRATA_GR_V3=1) - two kernels, stream-split ================
+ // The norm kernel runs on only T blocks (~16 us of pure latency per call) and `down` on 41 blocks (~280 GB/s).
+ // v3: `down` is split over (row group, stream[, column half]) = 164 or 328 blocks; each block stages its slice of
+@@ -740,6 +812,95 @@ __global__ void __launch_bounds__(THREADS) gr_down_staged_kernel(GrMulti m) {
+     }
+ }
+ 
++// q4speed STRATA_HC_DOWN4=1: gr_down_staged_kernel on blocks of NW = 4 warps (65 blocks: 64 x 4 down rows + one block
++// of the HC inject rows) instead of 8 warps (33 blocks, i.e. 33 of a 3090's 82 SMs reading the 4 MB w_down).  A warp
++// still owns one row and its lanes accumulate exactly the chunks, in exactly the order, of the 8-warp kernel (tiles
++// ascending, lane + 32 q within a tile, then the same xor tree), so every output is bit for bit the staged read's.
++template <int NT>
++__device__ __forceinline__ void stage_htile_nt(const GrMulti& m, int T, int h, float4* buf, int t) {
++    for (int i = t; i < T * (H_TILE / 4); i += NT) {
++        const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);
++        const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
++        cp_async16(buf + (size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1), src);
++    }
++}
++constexpr int D4_NW = 4;
++constexpr int D4_BLOCKS = LR / D4_NW;                 // 64 down blocks; block D4_BLOCKS holds the inject rows
++static_assert(HC <= D4_NW, "the inject rows fit one block");
++template <int MAX_T>
++__global__ void __launch_bounds__(D4_NW * 32) gr_down_staged4_kernel(GrMulti m) {
++    constexpr int NT = D4_NW * 32;
++    extern __shared__ __align__(16) float4 hbuf[];
++    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
++    constexpr int T = MAX_T;
++    const bool inject_block = blockIdx.x == D4_BLOCKS;
++    const int row = inject_block ? warp : blockIdx.x * D4_NW + warp;
++    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
++    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
++    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
++    const size_t buf_f4 = (size_t) T * (H_TILE / 4);
++    float acc[MAX_T];
++#pragma unroll
++    for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
++    uint4 wv[HQ], wnext[HQ];
++    if (active) {
++#pragma unroll
++        for (int q = 0; q < HQ; ++q) wv[q] = __ldg(w4 + lane + 32 * q);
++    }
++    stage_htile_nt<NT>(m, T, 0, hbuf, t);
++    cp_async_commit();
++    stage_htile_nt<NT>(m, T, 1, hbuf + buf_f4, t);
++    cp_async_commit();
++#pragma unroll 1
++    for (int h = 0; h < N_HTILES; ++h) {
++        if (active && h + 1 < N_HTILES) {
++#pragma unroll
++            for (int q = 0; q < HQ; ++q) wnext[q] = __ldg(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
++        }
++        if (h + 1 < N_HTILES) cp_async_wait1();
++        else cp_async_wait0();
++        __syncthreads();
++        const float4* cur = hbuf + (h & 1) * buf_f4;
++        if (active) {
++#pragma unroll
++            for (int q = 0; q < HQ; ++q) {
++                const int j = lane + 32 * q;
++                const Bf16x8 wvq = unpack8(wv[q]);
++#pragma unroll
++                for (int k = 0; k < MAX_T; ++k) {
++                    const float4* pk = cur + (size_t) k * (H_TILE / 4);
++                    acc[k] += dot8u(wvq, pk[j], pk[H_TILE / 8 + j]);
++                }
++            }
++        }
++        __syncthreads();
++        if (h + 2 < N_HTILES) stage_htile_nt<NT>(m, T, h + 2, hbuf + (h & 1) * buf_f4, t);
++        cp_async_commit();
++        if (h + 1 < N_HTILES) {
++#pragma unroll
++            for (int q = 0; q < HQ; ++q) wv[q] = wnext[q];
++        }
++    }
++    if (!active) return;
++    float s[MAX_T];
++#pragma unroll
++    for (int k = 0; k < MAX_T; ++k) s[k] = warp_sum(acc[k]);
++#pragma unroll
++    for (int k = 0; k < MAX_T; ++k) {
++        if (lane != k) continue;
++        if (inject_block) {
++            m.a[k].inject_out[row] = s[k];
++        } else {
++            const float x = s[k] / (float) HC;
++            m.a[k].lo[row] = x / (1.0f + __expf(-x));
++        }
++    }
++}
++static bool hc_down4() {
++    static const bool on = [] { const char* v = std::getenv("STRATA_HC_DOWN4"); return v != nullptr && std::atoi(v) != 0; }();
++    return on;
++}
++
+ // the current device is Volta (sm_70): the fast norm/up is its default
+ bool cur_dev_volta() {
+ #if defined(__HIPCC__)
+@@ -905,7 +1066,17 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long
+         if (staged) {
+             // #783 PR-g (stuchapin909): a launch of exactly ct <= 6 tokens is its own instantiation, the loop bounds
+             // are compile-time (the same sums in the same order); STRATA_NO_MULTI_GR=1 keeps the generic kernels
+-            if (exact_t && ct == 1) gr_down_staged_kernel<1, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
++            if (exact_t && ct >= 1 && ct <= 6 && hc_down4()) {   // q4speed: 65 blocks of 4 warps (bitwise the same)
++                switch (ct) {
++                    case 1: gr_down_staged4_kernel<1><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                    case 2: gr_down_staged4_kernel<2><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                    case 3: gr_down_staged4_kernel<3><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                    case 4: gr_down_staged4_kernel<4><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                    case 5: gr_down_staged4_kernel<5><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                    default: gr_down_staged4_kernel<6><<<D4_BLOCKS + 1, D4_NW * 32, smem, st>>>(c); break;
++                }
++            }
++            else if (exact_t && ct == 1) gr_down_staged_kernel<1, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+             else if (exact_t && ct == 2) gr_down_staged_kernel<2, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+             else if (exact_t && ct == 3) gr_down_staged_kernel<3, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+             else if (exact_t && ct == 4) gr_down_staged_kernel<4, true><<<DOWN_BLOCKS + 1, THREADS, smem, st>>>(c);
+@@ -922,6 +1093,16 @@ void launch_multi(const GrMulti& m, int variant, cudaStream_t st, unsigned long
+         }
+     }
+     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
++    static const bool up_pre = [] { const char* v = std::getenv("STRATA_HC_UP_PRE"); return v != nullptr && v[0] == '1'; }();
++    if (up_pre && !no_multi_gr && n_tok >= 1 && n_tok <= 4) {
++        switch (n_tok) {
++            case 1: gr_up_pre_kernel<1><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
++            case 2: gr_up_pre_kernel<2><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
++            case 3: gr_up_pre_kernel<3><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
++            default: gr_up_pre_kernel<4><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
++        }
++        return;
++    }
+ #if STRATA_GR_FAST_BUILD
+     if (fast) gr_up_fast_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+     else
+@@ -1025,6 +1206,9 @@ __device__ __forceinline__ float xor8(float v) {
+ #endif
+     return v;
+ }
++// q4speed: the old lane j's second chunk (32 + j) exists only for rows wider than 32 chunks (LR > 256); with
++// Qwen4's LR 256 gr_up_multi_kernel never adds it (lane < LR / 8 - 32), so it is neither read nor added here.
++constexpr bool UP_TAIL = LR / 8 > 32;
+ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
+     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+@@ -1041,7 +1225,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
+         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+ #pragma unroll
+         for (int q = 0; q < 4; ++q) w[p][q] = __ldg(w4 + j + 8 * q);
+-        w[p][4] = __ldg(w4 + 32 + j);
++        if constexpr (UP_TAIL) w[p][4] = __ldg(w4 + 32 + j);
++        else w[p][4] = make_uint4(0, 0, 0, 0);
+         if (j < T) {
+             const FusedGrArgs& a = m.a[j];
+             rv[p] = a.R[i];
+@@ -1060,7 +1245,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
+         for (int k = 0; k < kFusedGrMaxT; ++k) {
+             if (k >= T) break;
+             const float* l = lo[k];
+-            const float p0 = dot8(w[p][0], l + j * 8) + dot8(w[p][4], l + (32 + j) * 8);   // old lane j
++            const float p0 = UP_TAIL ? dot8(w[p][0], l + j * 8) + dot8(w[p][4], l + (32 + j) * 8)   // old lane j
++                                     : dot8(w[p][0], l + j * 8);   // q4speed: LR 256 = 32 chunks, no second chunk
+             const float p1 = dot8(w[p][1], l + (j + 8) * 8);                               // old lane j + 8
+             const float p2 = dot8(w[p][2], l + (j + 16) * 8);                              // old lane j + 16
+             const float p3 = dot8(w[p][3], l + (j + 24) * 8);                              // old lane j + 24
+diff --git a/src/kernels/cuda/native_bf16.cu b/src/kernels/cuda/native_bf16.cu
+index 0a42cc7..388f7ae 100644
+--- a/src/kernels/cuda/native_bf16.cu
++++ b/src/kernels/cuda/native_bf16.cu
+@@ -476,6 +476,103 @@ __global__ void f16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t ld
+                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
+ }
+ 
++
++// q4speed #62 (STRATA_F16_UNR=1): f16_f32_mmvf_rows_kernel at BLOCK_SIZE 256 with the row length known at compile time
++// (ITERS = n_in / 512 pair steps) and 2 rows per block: every weight word of the block is loaded before the first FMA
++// (2 * ITERS independent loads in flight per thread instead of a dynamic loop), and twice the blocks.  Each row's
++// arithmetic is the rows kernel's: thread t sums pairs t, t + 256, ... in order, the same warp butterfly, the same
++// 32-slot block reduction (slots past the 8 warps are the rows kernel's zeros) - so outputs are bitwise identical.
++// Microbench (kb/f16gemv.cu, RTX 3090, 2 tokens): 2048x8192 48.7 -> 42.6 us, 2048x4096 26.8 -> 22.5, 4096x2048
++// 27.2 -> 22.2, 2048x512 7.1 -> 4.8, 512x2048 7.9 -> 5.9.
++template <int NT, int RPB, int ITERS, int HINT = 0>
++__global__ void __launch_bounds__(256) f16_f32_mmvf_unr_kernel(const float* __restrict__ x, int64_t ldx,
++                                                               const uint16_t* __restrict__ w, float* __restrict__ y,
++                                                               int64_t ldy, int n_tok) {
++    constexpr int BLOCK_SIZE = 256;
++    constexpr int n_in = 2 * BLOCK_SIZE * ITERS;
++    const int t = threadIdx.x;
++    const int o0 = blockIdx.x * RPB;
++    __shared__ float partials[RPB][NT][BLOCK_SIZE / 32];
++    uint32_t wv[ITERS][RPB];
++#pragma unroll
++    for (int i = 0; i < ITERS; ++i)
++#pragma unroll
++        for (int r = 0; r < RPB; ++r)
++        {
++            const uint32_t* pw = reinterpret_cast<const uint32_t*>(w + (size_t) (o0 + r) * n_in) + t + i * BLOCK_SIZE;
++            // HINT 1 (STRATA_F16_UNR=2): the same 4-byte load with no L1 allocation and a 256-byte L2 prefetch
++            if constexpr (HINT == 1) asm volatile("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(wv[i][r]) : "l"(pw));
++            else wv[i][r] = __ldg(pw);
++        }
++    float acc[RPB][NT];
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
++#pragma unroll
++    for (int i = 0; i < ITERS; ++i) {
++        const int pair = t + i * BLOCK_SIZE;
++        float2 in[NT];
++#pragma unroll
++        for (int k = 0; k < NT; ++k)
++            in[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair] : make_float2(0.0f, 0.0f);
++#pragma unroll
++        for (int r = 0; r < RPB; ++r) {
++            const float w0 = __half2float(__ushort_as_half((unsigned short) wv[i][r]));
++            const float w1 = __half2float(__ushort_as_half((unsigned short) (wv[i][r] >> 16)));
++#pragma unroll
++            for (int k = 0; k < NT; ++k) {
++                acc[r][k] = __fmaf_rn(w0, in[k].x, acc[r][k]);
++                acc[r][k] = __fmaf_rn(w1, in[k].y, acc[r][k]);
++            }
++        }
++    }
++#pragma unroll
++    for (int r = 0; r < RPB; ++r)
++#pragma unroll
++        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
++    if ((t & 31) == 0)
++#pragma unroll
++        for (int r = 0; r < RPB; ++r)
++#pragma unroll
++            for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
++    __syncthreads();
++    if (t < 32) {
++#pragma unroll
++        for (int r = 0; r < RPB; ++r)
++#pragma unroll
++            for (int k = 0; k < NT; ++k) {
++                float v = t < BLOCK_SIZE / 32 ? partials[r][k][t] : 0.0f;
++                v = mmvf_warp_sum(v);
++                if (t == 0 && k < n_tok) y[(size_t) k * ldy + o0 + r] = v;
++            }
++    }
++}
++
++namespace {
++template <int ITERS, int RPB, int HINT>
++void launch_f16_unr_r(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_out, int n_tok,
++                      cudaStream_t st) {
++    const unsigned nb = (unsigned) (n_out / RPB);
++    if (n_tok <= 1) f16_f32_mmvf_unr_kernel<1, RPB, ITERS, HINT><<<nb, 256, 0, st>>>(x, ldx, w, y, ldy, n_tok);
++    else if (n_tok <= 2) f16_f32_mmvf_unr_kernel<2, RPB, ITERS, HINT><<<nb, 256, 0, st>>>(x, ldx, w, y, ldy, n_tok);
++    else if (n_tok <= 4) f16_f32_mmvf_unr_kernel<4, RPB, ITERS, HINT><<<nb, 256, 0, st>>>(x, ldx, w, y, ldy, n_tok);
++    else f16_f32_mmvf_unr_kernel<8, RPB, ITERS, HINT><<<nb, 256, 0, st>>>(x, ldx, w, y, ldy, n_tok);
++}
++// mode 1: 2 rows per block, plain loads.  mode 2 (q4speed #69, microbench kb/f16gemv2.cu): 1 row per block for rows of
++// 1024+ (2 for 512, the shared expert's down), L2 256-byte prefetch loads.  Every variant is bitwise the rows kernel.
++template <int ITERS>
++void launch_f16_unr(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_out, int n_tok,
++                    cudaStream_t st, int mode) {
++    if (mode == 2) {
++        if (ITERS >= 2) launch_f16_unr_r<ITERS, 1, 1>(x, ldx, w, y, ldy, n_out, n_tok, st);
++        else launch_f16_unr_r<ITERS, 2, 1>(x, ldx, w, y, ldy, n_out, n_tok, st);
++    } else {
++        launch_f16_unr_r<ITERS, 2, 0>(x, ldx, w, y, ldy, n_out, n_tok, st);
++    }
++}
++}  // namespace
++
+ namespace {
+ template <int B>
+ void launch_f16_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out,
+@@ -499,7 +596,17 @@ void f16_head_gemv_fp32_mmvf(const float* x, int64_t ldx, const uint16_t* w, flo
+     // the paired loads need an even row length and stride, 4-byte aligned weights and 8-byte aligned activations
+     const bool paired = rows && n_in % 2 == 0 && ldx % 2 == 0 && (reinterpret_cast<uintptr_t>(w) & 3u) == 0 &&
+                         (reinterpret_cast<uintptr_t>(x) & 7u) == 0;
+-    if (paired) {
++    static const int unr = [] { const char* v = std::getenv("STRATA_F16_UNR"); return v ? std::atoi(v) : 0; }();
++    if (paired && unr > 0 && n_out % 2 == 0 && mmvf_block_size(n_in) == 256 &&
++        (n_in == 512 || n_in == 1024 || n_in == 2048 || n_in == 4096)) {
++        const int no = (int) n_out;
++        switch (n_in) {
++            case 512: launch_f16_unr<1>(x, ldx, w, y, ldy, no, n_tok, st, unr); break;
++            case 1024: launch_f16_unr<2>(x, ldx, w, y, ldy, no, n_tok, st, unr); break;
++            case 2048: launch_f16_unr<4>(x, ldx, w, y, ldy, no, n_tok, st, unr); break;
++            default: launch_f16_unr<8>(x, ldx, w, y, ldy, no, n_tok, st, unr); break;
++        }
++    } else if (paired) {
+         const int ni = (int) n_in, no = (int) n_out;
+         switch (mmvf_block_size(n_in)) {
+             case 32: launch_f16_rows<32>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
+diff --git a/src/kernels/cuda/verify_kernels.cu b/src/kernels/cuda/verify_kernels.cu
+index 6642f07..ec386d1 100644
+--- a/src/kernels/cuda/verify_kernels.cu
++++ b/src/kernels/cuda/verify_kernels.cu
+@@ -1177,6 +1177,97 @@ void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip,
+     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
+     check("wait_flag_ge_or");
+ }
++__global__ void dchain_stage_kernel(const volatile int32_t* vtok, volatile int32_t* vout, int T, long long pos0, int vmax_t,
++                                    int32_t* vcommit, int32_t* dtok, int32_t* dstep, int32_t* dpos, int NH, int32_t* drow,
++                                    int dmax_t) {
++    __shared__ int s_a;
++    if (threadIdx.x == 0) {
++        unsigned long long gt;
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(gt));
++        vout[vmax_t + 3] = (int32_t) (gt & 0xffffffffu);   // q4speed: the GPU clock at the window's end (ns, low word)
++        int a = 0;
++        while (a < T - 1 && vtok[a + 1] == vout[a]) ++a;
++        s_a = a;
++        vcommit[0] = a + 1;
++        vcommit[1] = a;
++        for (int t = 0; t < vmax_t; ++t) vcommit[2 + t] = t <= a ? (int32_t) (pos0 + t) : -1;
++        drow[0] = a;
++        drow[1] = 0;
++        vout[vmax_t] = a;
++    }
++    __syncthreads();
++    const int a = s_a;
++    for (int t = threadIdx.x; t < T; t += blockDim.x) dtok[t] = vout[t];
++    for (int r = 0; r <= T; ++r) {   // rows 0..T-1: the catch-up cells; row T: draft 0 (row 2 * dmax_t - 1, cell pos0 + a)
++        const long long cell = r < T ? pos0 + r : pos0 + a;
++        const int row = r < T ? r : 2 * dmax_t - 1;
++        if (threadIdx.x == 0) {
++            dstep[row * 4 + 0] = (int32_t) cell;
++            dstep[row * 4 + 1] = (int32_t) (cell + 1);
++            dstep[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
++            dstep[row * 4 + 3] = (int32_t) (cell + 1);
++        }
++        for (int h = threadIdx.x; h < NH; h += blockDim.x) dpos[row * NH + h] = (int32_t) cell;
++    }
++}
++__global__ void dchain_vstage_kernel(int32_t* vtok, int32_t* vstep, int32_t* vpos, int NH, int NKV, int IQ, int vmax_t,
++                                     volatile int32_t* vout, const volatile int32_t* dout, const volatile float* dprob,
++                                     long long pos0, int T, int idx_block, int wmax, volatile uint32_t* seq,
++                                     volatile uint32_t* flag, volatile uint32_t* flagA, volatile uint32_t* flagB,
++                                     volatile uint32_t* plan_err, uint32_t res_seq) {
++    __shared__ int s_a, s_d;
++    if (threadIdx.x == 0) {
++        s_a = vout[vmax_t];
++        s_d = dout[0];
++    }
++    __syncthreads();
++    const int a = s_a, d = s_d;
++    const long long p1 = pos0 + a + 1;
++    int32_t* pk = vpos + (size_t) vmax_t * NH;
++    int32_t* pi = pk + (size_t) vmax_t * NKV;
++    for (int t = 0; t < T; ++t) {
++        const int32_t pt = (int32_t) (p1 + t);
++        for (int h = threadIdx.x; h < NH; h += blockDim.x) vpos[t * NH + h] = pt;
++        for (int h = threadIdx.x; h < NKV; h += blockDim.x) pk[t * NKV + h] = pt;
++        for (int h = threadIdx.x; h < IQ; h += blockDim.x) pi[t * IQ + h] = pt;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        const int32_t x = vout[a];
++        vtok[0] = x;
++        vtok[1] = d;
++        for (int t = 0; t < T; ++t) {
++            const long long pt = p1 + t, nkv = pt + 1;
++            vstep[t * 4 + 0] = (int32_t) pt;
++            vstep[t * 4 + 1] = (int32_t) nkv;
++            vstep[t * 4 + 2] = (int32_t) (nkv / idx_block);
++            vstep[t * 4 + 3] = (int32_t) (nkv < wmax ? nkv : wmax);
++        }
++        vout[vmax_t - 1] = (int32_t) *plan_err;
++        unsigned long long gt;
++        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(gt));
++        plan_err[2] = (uint32_t) (gt & 0xffffffffu);   // q4speed: the GPU clock when the next window's inputs are staged
++        vout[vmax_t + 1] = d;
++        vout[vmax_t + 2] = __float_as_int(dprob[0]);
++        *seq = 0; *flag = 0; *flagA = 0; *flagB = 0; *plan_err = 0;
++        __threadfence_system();
++        plan_err[1] = res_seq;   // LAST, and at the LOWEST address the host's one read covers: a read that sees it
++        __threadfence_system();  // reads every word above it afterwards, all written before it
++    }
++}
++void dchain_vstage(int32_t* vtok, int32_t* vstep, int32_t* vpos, int NH, int NKV, int IQ, int vmax_t, int32_t* vout,
++                   const int32_t* dout, const float* dprob, long long pos0, int T, int idx_block, int wmax, uint32_t* seq,
++                   uint32_t* flag, uint32_t* flagA, uint32_t* flagB, uint32_t* plan_err, uint32_t res_seq, void* stream) {
++    dchain_vstage_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(vtok, vstep, vpos, NH, NKV, IQ, vmax_t, vout, dout, dprob, pos0, T,
++                                                              idx_block, wmax, seq, flag, flagA, flagB, plan_err, res_seq);
++    check("dchain_vstage");
++}
++void dchain_stage(const int32_t* vtok, int32_t* vout, int T, long long pos0, int vmax_t, int32_t* vcommit, int32_t* dtok,
++                  int32_t* dstep, int32_t* dpos, int NH, int32_t* drow, int dmax_t, void* stream) {
++    dchain_stage_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(vtok, vout, T, pos0, vmax_t, vcommit, dtok, dstep, dpos, NH,
++                                                             drow, dmax_t);
++    check("dchain_stage");
++}
+ void copy_i32_from_mapped_unless(int32_t* dst, const int32_t* src, long long n, const uint32_t* skip, uint32_t value,
+                                  void* stream) {
+     if (n <= 0) return;
+diff --git a/src/prefill/prefill.cpp b/src/prefill/prefill.cpp
+index b0bf024..37201bb 100644
+--- a/src/prefill/prefill.cpp
++++ b/src/prefill/prefill.cpp
+@@ -1319,9 +1319,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     // drafter's own pass for a ring (the A/B).
+     static const bool ring_ok = [] { const char* v = std::getenv("STRATA_MTP_BATCH_RING"); return v == nullptr || v[0] != '0'; }();
+     core::QsaState& st = mtp.kv_state_rw();
++    // STRATA_DRAFT_KV_WHY=1: say once why this pass declined (the drafter's own pass then reads the chunk in groups)
++    auto decline = [](const char* why) {
++        static const bool say = std::getenv("STRATA_DRAFT_KV_WHY") != nullptr;
++        static bool said = false;
++        if (say && !said) { said = true; std::fprintf(stderr, "strata draft kv: declined (%s)\n", why); }
++        return false;
++    };
+     if (off || n <= 0 || m.g == nullptr || m.region == nullptr || (st.kv_mode != 0 && !(st.kv_mode == 2 && ring_ok)) ||
+         st.kv_hybrid || mtp.device() != m.device)
+-        return false;
++        return decline(off ? "STRATA_MTP_BATCH=0" : m.region == nullptr ? "no region" : st.kv_hybrid ? "hybrid KV"
++                       : mtp.device() != m.device ? "another device" : "KV mode");
+     const auto t0 = Clock::now();
+     const core::ModelGeometry& g = *m.g;
+     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
+@@ -1336,7 +1344,17 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     const void* w_k = mtp.tensor_q8("self_attn.k_proj.weight");
+     const void* w_v = mtp.tensor_q8("self_attn.v_proj.weight");
+     const float* w_kn = mtp.tensor_f32("self_attn.k_norm.weight");
+-    if (!w_ne || !w_fe || !w_nh || !w_fh || !w_hn || !w_dn || !w_up || !w_k || !w_v || !w_kn) return false;
++    // Qwen4-35B-A3B (HOM-496): the runtime pack keeps the drafter's four matrices as exact BF16, not Q8_0 (the
++    // drafter's own pass takes them through exact_bf16_projection).  All four BF16: the BF16 x BF16 GEMM the
++    // hyper-connection read already uses.  STRATA_MTP_BATCH_BF16=0: decline as before (the A/B).
++    static const bool bf16_ok = [] { const char* v = std::getenv("STRATA_MTP_BATCH_BF16"); return v == nullptr || v[0] != '0'; }();
++    const uint16_t* b_fe = w_fe ? nullptr : mtp.tensor_bf16("fc_embedding.weight");
++    const uint16_t* b_fh = w_fh ? nullptr : mtp.tensor_bf16("fc_hidden.weight");
++    const uint16_t* b_k = w_k ? nullptr : mtp.tensor_bf16("self_attn.k_proj.weight");
++    const uint16_t* b_v = w_v ? nullptr : mtp.tensor_bf16("self_attn.v_proj.weight");
++    const bool exact16 = bf16_ok && b_fe && b_fh && b_k && b_v;
++    if (!w_ne || !w_nh || !w_hn || !w_dn || !w_up || !w_kn) return decline("a norm or hyper-connection tensor is missing");
++    if (!exact16 && (!w_fe || !w_fh || !w_k || !w_v)) return decline("the drafter's matrices are neither all Q8_0 nor all BF16");
+     const core::NativeEmbed* nemb = core::native_embed();
+     const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
+     if (!nemb && (wemb == nullptr || wemb->codebook_iq4nl || wemb->ne0 != g.n_embd || wemb->group_elems <= 0 ||
+@@ -1350,13 +1368,13 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     // E-9: the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so
+     // its K/V stay close to what the drafter computes itself; STRATA_MTP_BATCH_F16=1: FP16 GEMMs (the A/B)
+     static const bool f16_only = [] { const char* v = std::getenv("STRATA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
+-    const bool q8 = !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
++    const bool q8 = !exact16 && !f16_only && mmq::built() && mmq::fits(kQ8_0, Nn) && mmq::fits(kQ8_0, KV);   // #420
+     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
+                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
+     int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
+     if (st.kv_mode == 2)   // a ring: one batch's cells must not share a slot (a batch can straddle one page more)
+         B = std::min<int64_t>(B, ((st.n_slots - 1) * strata::kernels::qsa_real_shapes().page_size) & ~(int64_t) 63);
+-    if (B < 64) return false;
++    if (B < 64) return decline("the region holds fewer than 64 rows");
+     uint8_t* q = m.region;
+     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
+     float* emb = (float*) carve((size_t) B * Nn * 4);
+@@ -1396,7 +1414,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+     }
+     // y[rows, n_out] = x[rows, k] . w^T for a Q8_0 matrix: MMQ from the FP32 rows (bounds slot 0: rows, 1: rows*hc)
+     auto proj = [&](const float* x, const uint16_t* x16, const void* w, float* y, int64_t rows, int64_t n_out,
+-                    int64_t k, int slot) {
++                    int64_t k, int slot, const uint16_t* wb = nullptr) {
++        if (wb) { m.gemm.bf16(x16, wb, y, rows, n_out, k); return; }   // exact16: x16 is the BF16 image
+         if (!q8) { m.gemm.native(x16, kQ8_0, w, y, rows, n_out, k); return; }
+         mmq::quantize(x, nullptr, xq, kQ8_0, k, k, rows, m.cs);
+         mmq::Product p;
+@@ -1431,25 +1450,28 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
+                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), emb, m.cs);
+         }
+         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
+-        if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
+-        proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
++        if (exact16) to_bf16(emb, en16, nb * Nn, m.cs);
++        else if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
++        proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0, b_fe);
+         cudaMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, cudaMemcpyDeviceToDevice, m.cs);
+         if (mtp.hnorm_per_stream())   // --mtp-hnorm stream: as the drafter's own pass (mtp.cpp)
+             strata::kernels::native_qsa_rms_norm_grouped(hn, w_nh, hn, (int) Nn, (int) g.hc, (int) (nb * g.hc), EPS, m.cs);
+         else
+             rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
+-        if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
+-        proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden
++        if (exact16) to_bf16(hn, hn16, nb * HCN, m.cs);
++        else if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
++        proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1, b_fh);   // every stream through fc_hidden
+         strata::kernels::add_streams_broadcast(h2, e2, Rm, Nn, (int) g.hc, (int) nb, m.cs);
+         // the attention hyper-connection's read (its mixed input only: this pass writes nothing back)
+         gr_norm_rs(Rm, w_hn, EPS, grs, xn16, nb, m.cs);
+         m.gemm.bf16(xn16, w_dn, lo, nb, LR, HCN);
+         gr_silu(lo, lo16, nb, m.cs);
+         m.gemm.bf16(lo16, w_up, gated, nb, HCN, LR);
+-        gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
++        if (exact16) gr_mix_r(Rm, grs, w_hn, gated, mixed, mixed_h, nb, m.cs);   // mixed_h takes the BF16 image
++        else gr_mix_r(Rm, grs, w_hn, gated, mixed, nullptr, nb, m.cs, mixed_h);
+         // K and V into the drafter's cache, as the prompt path's QSA layers append theirs
+-        proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0);
+-        proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0);
++        proj(mixed, mixed_h, w_k, Kc, nb, KV, Nn, 0, b_k);
++        proj(mixed, mixed_h, w_v, Vc, nb, KV, Nn, 0, b_v);
+         rms_rows(Kc, w_kn, nb * g.n_head_kv, g.head_dim, g.head_dim, EPS, m.cs);
+         rope(Kc, nb, g.n_head_kv, g.head_dim, KV, c0, strata::kernels::rope_scaling(), m.cs);
+         if (st.kv_rot) {   // rotated as the drafter's own decode stores them (mtp.cpp)
+diff --git a/src/program/generate.cpp b/src/program/generate.cpp
+index 332e351..6217a16 100644
+--- a/src/program/generate.cpp
++++ b/src/program/generate.cpp
+@@ -10694,7 +10694,8 @@ int main(int argc, char** argv) {
+                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
+                 bool from_sfx = false;
+                 int sfx_match = 0;
+-                if (o.suffix_draft > 0 && !first_window) {
++                const bool dc_pre = ver.prelaunched();   // STRATA_DCHAIN=2: this window is already on the card
++                if (o.suffix_draft > 0 && !first_window && !dc_pre) {
+                     const int k = sfx.propose(S - 1, sbuf.data());
+                     sfx_match = sfx.last_match();
+                     if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+@@ -10704,7 +10705,7 @@ int main(int argc, char** argv) {
+                 }
+                 // --lookup-chain: what followed an earlier occurrence of the context + the MTP's drafts, after them
+                 int chain_n = 0, cm = 0;
+-                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S) {
++                if (o.lookup_chain > 0 && !first_window && !from_sfx && T < S && !dc_pre) {
+                     int csrc = -1;
+                     const int nt = chain_tail(sfx, drafts.data(), T - 1, ctail);
+                     chain_n = strata::spec::propose_from_sources(lookup_src, ctail.data(), nt, T - 1,
+@@ -10759,6 +10760,27 @@ int main(int argc, char** argv) {
+                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
+                 // a suffix window and the lookup chain's tail are point masses and keep the exact-match rule
+                 if (use_mtp && mtp.prob() && !from_sfx && T_mtp > 1) ver.set_spec_q(mtp.spec_q(), T_mtp - 1);
++                // q4speed STRATA_DCHAIN=1: the commit and the next draft queued behind this window on the card (the
++                // accepted count, the commit counts and the drafter's inputs written there), one sync for all three
++                static const bool dchain_env = [] { const char* v = std::getenv("STRATA_DCHAIN"); return v != nullptr && std::atoi(v) != 0; }();
++                static const bool dchain_se = [] { const char* v = std::getenv("STRATA_SAMPLE_EARLY"); return v != nullptr && std::atoi(v) != 0; }();
++                const bool dchain_now = dchain_env && use_mtp && !pipe && !first_window && T >= 2 && T == T_mtp && !from_sfx &&
++                                        chain_n == 0 && hist_n == 0 && !mtp.coupled() && !mtp.prob() &&
++                                        (req_sp.greedy || dchain_se) && mtp.dchain_ready(T);
++                if (dc_pre && !dchain_now) {
++                    std::printf("ERR dchain: a pre-launched window cannot run as this one\n");
++                    return 1;
++                }
++                static const bool dchain2 = [] { const char* v = std::getenv("STRATA_DCHAIN"); return v != nullptr && std::atoi(v) >= 2; }();
++                const bool dchain_next = dchain2 && dchain_now && p + 2 * T + 1 <= o.max_context &&
++                                         (!kvg.on || p + 2 * T + 64 < kvg.cells) && produced_n + 2 * T < max_new;
++                if (dchain_now)
++                    ver.pre_sync_hook = [&, T, dchain_next](std::string& e) {
++                        return ver.dchain_launch(mtp.dchain_tok(), mtp.dchain_step(), mtp.dchain_pos(), (int) g.n_head,
++                                                 mtp.dchain_row(), mtp.dchain_max_t(), e) &&
++                               mtp.dchain_launch(T, e) &&
++                               (!dchain_next || ver.dchain_prelaunch(mtp.dchain_out_dev(), mtp.dchain_prob_dev(), e));
++                    };
+                 if (!ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err) || drive.d.failed) {
+                     std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
+                     return 1;
+@@ -10793,7 +10815,15 @@ int main(int argc, char** argv) {
+                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
+                 if (!drive.d.usage.empty() && !ajob && ((rounds + 1) % o.adapt_every) == 0)
+                     adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+-                if (!ver.commit(a + 1, err)) {
++                if (dchain_now && ver.dchain_a() != a) {
++                    if (adapt_thr.joinable()) adapt_thr.join();
++                    std::string derr;
++                    (void) ver.dchain_drain(derr);   // never leave a window spinning on the card
++                    std::printf("ERR dchain: the device accepted %d, the host %d\n", ver.dchain_a(), a);
++                    return 1;
++                }
++                if (dchain_now) ver.commit_book(a + 1);
++                else if (!ver.commit(a + 1, err)) {
+                     if (adapt_thr.joinable()) adapt_thr.join();
+                     std::printf("ERR %s\n", err.c_str());
+                     return 1;
+@@ -10821,7 +10851,9 @@ int main(int argc, char** argv) {
+                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
+                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
+                 const bool drafted = !use_mtp || eos || produced_n >= max_new ||
+-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
++                                     (dchain_now ? mtp.dchain_finish(T, outv.data(), a, drafts.data(), dprob.data(), err,
++                                                                     ver.prelaunched(), ver.dchain_draft(), ver.dchain_prob())
++                                                 : mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p));
+                 {
+                     const Clock::time_point tw3 = Clock::now();
+                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
+@@ -10848,6 +10880,13 @@ int main(int argc, char** argv) {
+                 x = outv[(size_t) a];
+                 p += a + 1;
+             }
++            {   // STRATA_DCHAIN=2: a window launched behind the last one is released and finished unused
++                std::string derr;
++                if (!ver.dchain_drain(derr)) {
++                    std::printf("ERR %s\n", derr.c_str());
++                    return 1;
++                }
++            }
+             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+             // the last commit (set_commit_async): the session is complete before anything reads or copies it
+             if (!ver.wait_commit(err)) {
