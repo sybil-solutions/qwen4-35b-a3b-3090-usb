@@ -1,60 +1,48 @@
 # qwen4-35b-a3b-3090-usb
 
-Qwen4-35B-A3B (EXL3, routed experts at 3 bpw MCG) with a **500,480-token context** on one **RTX 3090 24 GB attached to
-a Mac mini M4 (16 GB) through a tinygrad Chestnut USB dock**. All 10,240 routed experts, the dense layers, the output
-head, the MTP draft layer and a q4_0 KV cache for the whole window are resident on the card; the 41 GB n-gram table is
-read from the SSD per token. MTP speculative decoding is on (one draft per verify window). Vision runs on the Mac's GPU.
+Qwen4-35B-A3B (EXL3, routed experts at 3 bpw MCG) with a **500,480-token solo context** (and up to **4 concurrent sequences** with `--batch 4`) on one **RTX 3090 24 GB attached to a Mac mini M4 (16 GB) through a tinygrad Chestnut USB dock**. All 10,240 routed experts, the dense layers, the output head, the MTP draft layer, 6 resident VRAM conversation checkpoint slots, and a q4_0 KV cache for the whole window are resident on the card; the 41 GB n-gram table is read from the SSD per token (with a 4M-row RAM cache). MTP speculative decoding is on (one draft per verify window). Vision runs on the Mac's GPU.
 
-Since 2026-12-06 the dense projections, the hyper-connection projections and the output head are served as Q8_0
-(converted from the 16-bit weights by `pack/q8conv.py`), which is a labelled lossy step: see *Quality* below. The
-earlier all-16-bit recipe is commit `6e0c7366c156863f5f9f81739ee68313eb25d7bc` of this repository.
+Since 2026-12-06 the dense projections, the hyper-connection projections and the output head are served as Q8_0 (converted from the 16-bit weights by `pack/q8conv.py`, packed in-place into 16B-aligned Q8_0_RSOA at load time), which is a labelled lossy step: see *Quality* below. The earlier all-16-bit recipe is commit `6e0c7366c156863f5f9f81739ee68313eb25d7bc`, and the 2026-12-06 Q8_0 milestone (134 tok/s, C1-only) is commit `f80588ea112bf26b15ffdb63ca62a81910af1037`.
 
-Weights: [`0xSero/Qwen4-35B-A3B-EXL3-MCG3`](https://huggingface.co/0xSero/Qwen4-35B-A3B-EXL3-MCG3) at revision
-`893b386483abe42e0e8533c3b0456567daf99c0a`. Engine: [Strata](https://github.com/Niko1221/Strata) at commit
-`fb58e0dbc8399662c0e47c76578c6e878b14f6cf` plus the three patches in `patches/strata/`, running on macOS through the
-`tgcu` CUDA-runtime shim on tinygrad's NV backend (the rig of
-[qwen38-flash-next-3090-usb-offload](https://github.com/sybil-solutions/qwen38-flash-next-3090-usb-offload)).
+Weights: [`0xSero/Qwen4-35B-A3B-EXL3-MCG3`](https://huggingface.co/0xSero/Qwen4-35B-A3B-EXL3-MCG3) at revision `893b386483abe42e0e8533c3b0456567daf99c0a`. Engine: [Strata](https://github.com/Niko1221/Strata) at commit `fb58e0dbc8399662c0e47c76578c6e878b14f6cf` plus the four patches in `patches/strata/`, running on macOS through the `tgcu` CUDA-runtime shim on tinygrad's NV backend (the rig of [qwen38-flash-next-3090-usb-offload](https://github.com/sybil-solutions/qwen38-flash-next-3090-usb-offload)).
 
-## Results (2026-12-06)
+## Results (2026-12-10, `v123-vram-ckpt`)
 
-Best config (`configs/best-config.json.tmpl`), prose, thinking off, unique cold prompts, no output caps, medians.
-Harness: `bench/sweep.sh`. Raw cells: `results/runs/2026-12-06-speed-bench-q26/`.
+Best config (`configs/best-config.json.tmpl`, `bin-v79`, `libstrata_exl3_v11.dylib`, `--batch 4`), prose, thinking off, unique cold prompts, no output caps, medians. Raw cells: `results/runs/2026-12-10-speed-bench-ab-v123-vram-ckpt/`, `results/runs/2026-12-10-v123-c4-0ctx/`, `results/runs/2026-12-10-v123-ladder-500k/`.
 
 | prefill size | prefill speed | decode speed | concurrency | kv cache | gpu count |
 |---|---|---|---|---|---|
-| 8k | 1,623 tok/s | 129.3 tok/s | 1 | q4_0, 500,480 tokens | 1 |
-| 8k | 1,566 tok/s | 126.5 tok/s per stream (65.3 aggregate) | 2 | q4_0, 500,480 tokens | 1 |
-| 8k | 1,594 tok/s | 128.7 tok/s per stream (53.8 aggregate) | 4 | q4_0, 500,480 tokens | 1 |
-| 32k | 1,801 tok/s | 124.2 tok/s | 1 | q4_0, 500,480 tokens | 1 |
-| 32k | 1,808 tok/s | 125.4 tok/s per stream (29.9 aggregate) | 2 | q4_0, 500,480 tokens | 1 |
+| 0 (73 tok) | 856 tok/s (`0.086 s` TTFT) | **166.5 tok/s** (warm `170.7`) | 1 | q4_0, 500,480 tokens | 1 |
+| 0 (75 tok) | 791 tok/s (`0.336 s` p50 TTFT) | **81.0 tok/s per stream (302.6 aggregate, 313.6 rows/s)** | 4 | q4_0, 49,152/slot | 1 |
+| 8k | **3,708 tok/s** (needle `4,712`) | **166.1 tok/s** | 1 | q4_0, 500,480 tokens | 1 |
+| 32k | **4,585 tok/s** | **156.5 tok/s** (up to `164.4`) | 1 | q4_0, 500,480 tokens | 1 |
 
-The engine runs one sequence at a time, so concurrent requests queue: per-stream decode holds and the aggregate falls.
-With no context: decode 134.0 tok/s, time to first token 0.71 s. Greedy, the same essay prompt runs at 145 tok/s
-(11.3 ms per verify window, 1.65 tokens per window).
+Continuous batching (`--batch 4`) runs up to 4 concurrent sequences on the GPU (`STRATA_BATCH_SLOTS=1`, `STRATA_BATCH_DCHAIN=1`, `STRATA_BATCH_CTX=49152`), scaling aggregate decode to **302.6–313.6 tok/s** (5.6×–5.8× vs the 2026-12-06 serial C4 aggregate of 53.8 tok/s). Resident VRAM conversation checkpoints (`STRATA_CKPT_VRAM_SLOTS=6`, 6 × 63.1 MiB) cut multi-turn checkpoint latency from 272–305 ms over USB4 to **61–94 ms** (4/4 turns bitwise exact).
 
-Long context (needle task, temperature 0, `results/runs/2026-12-06-speed-bench-q26-ladder/`): the needle comes back
-exactly at every size.
+Long context (needle task, temperature 0, `results/runs/2026-12-10-v123-ladder-500k/`): the needle comes back **exact at every size (5/5)**:
 
-| prompt tokens | prefill speed | time to first token |
-|---|---|---|
-| 7,820 | 1,218 tok/s | 6.4 s |
-| 31,432 | 1,762 tok/s | 17.8 s |
-| 127,942 | 1,813 tok/s | 70.6 s |
-| 249,974 | 1,732 tok/s | 144.3 s |
-| 498,943 | 1,578 tok/s | 316.1 s |
+| prompt tokens | prefill speed | time to first token | decode (needle) |
+|---|---|---|---|
+| 7,919 | **4,711.7 tok/s** | **1.681 s** | 220.4 tok/s |
+| 30,943 | **4,546.2 tok/s** | **6.806 s** | 213.6 tok/s |
+| 127,960 | **4,432.7 tok/s** | **28.868 s** | 207.4 tok/s |
+| 249,980 | **4,115.4 tok/s** | **60.742 s** | 193.4 tok/s |
+| 498,947 | **3,541.7 tok/s** | **140.878 s** (was 316.1 s) | 177.1 tok/s |
 
-Also checked on this config: reasoning split, a tool round trip, an image read exactly (`results/gates_extra-v26.json`),
-and a 4-turn greedy conversation that gives the same four outputs twice (`results/turns-q26.log`).
+Also verified on `v123-vram-ckpt`: reasoning split (`0.23 s`), tool round trip (`0.47 s`), 4-turn greedy determinism (4/4 bitwise exact), and `646 MiB` free VRAM headroom after 499K + C4.
 
 Against earlier builds (same harness):
 
-| metric | first correct build | 2026-12-05 recipe (`6e0c736`) | 2026-12-06 16-bit best (`q16`) | now |
+| metric | first correct build | 2026-12-05 recipe (`6e0c736`) | 2026-12-06 Q8_0 (`f80588e`) | now (`v123-vram-ckpt`) |
 |---|---|---|---|---|
-| decode, 1 user, no context | 49.5 tok/s | 67.6 tok/s | 110.9 tok/s | 134.0 tok/s |
-| decode, 1 user, 8k | 49.3 tok/s | 69.1 tok/s | 113.4 tok/s | 129.3 tok/s |
-| decode, 1 user, 32k | 47.2 tok/s | 66.6 tok/s | 106.8 tok/s | 124.2 tok/s |
-| prefill 8k | 1,057 tok/s | 1,191 tok/s | 1,676 tok/s | 1,623 tok/s |
-| prefill 32k | 1,159 tok/s | 1,282 tok/s | 1,857 tok/s | 1,801 tok/s |
+| decode, 1 user, no context | 49.5 tok/s | 67.6 tok/s | 134.0 tok/s | **166.5 tok/s** (warm `170.7`) |
+| decode, 1 user, 8k | 49.3 tok/s | 69.1 tok/s | 129.3 tok/s | **166.1 tok/s** |
+| decode, 1 user, 32k | 47.2 tok/s | 66.6 tok/s | 124.2 tok/s | **156.5 tok/s** |
+| decode, 4 users aggregate | — | — | 53.8 tok/s (serial) | **302.6–313.6 tok/s** (5.6×–5.8×) |
+| TTFT, no context | — | — | 0.710 s | **0.086 s** (8.3× faster) |
+| prefill 8k (`ab.sh` / needle) | 1,057 tok/s | 1,191 tok/s | 1,623 tok/s | **3,708 / 4,712 tok/s** |
+| prefill 32k (`ab.sh`) | 1,159 tok/s | 1,282 tok/s | 1,801 tok/s | **4,585 tok/s** (2.55×) |
+| prefill 499k needle TTFT | — | — | 316.1 s (1,578 tok/s) | **140.9 s (3,542 tok/s)** |
 
 ### Quality
 
@@ -92,8 +80,9 @@ hyper-connection read, a third verify row, longer time slices, several HC-read k
 | `patches/strata/0001-exl3-tgcu-q4lite-port.patch` | Strata `fb58e0d` to the macOS / tgcu / EXL3 engine with the Qwen4-35B-A3B port |
 | `patches/strata/0002-qwen4-35b-a3b-fixes-and-speed.patch` | four correctness fixes and two speed changes on top (below) |
 | `patches/strata/0003-native-q8-dense-dchain-f16-unroll-draft-kv.patch` | the 2026-12-06 climb: chained verify windows, batched draft K/V, unrolled F16 GEMV, Q8_0 native matrices over 16-bit ones, Q8_0 HC read (11 files) |
+| `patches/strata/0004-v27-to-v123-speed-climb.patch` | the 2026-12-06–2026-12-10 speed climb (`v27`–`v123`, 41 files): continuous `--batch 4` with zero-bubble GPU pipelining, 16B-aligned Q8_0_RSOA dense/HC/head GEMV & dp4a kernels, 284 TOPS INT8 Tensor Core prefill GEMMs (`128x128x64` + `64x128x64`) & INT8 HC upmix, 1-wave BF16-TC GDN chunk prep & scan (`STRATA_GDN_CHUNKED=4`), double-buffered cp.async Q4_0 prefill attention + INT8 block scores, async PLE GCD I/O pool + 4M-row cache, and RAII resident VRAM conversation checkpoint pool (`STRATA_CKPT_VRAM_SLOTS=6`) |
 | `patches/shim/0001-shim-since-fa41f7c.patch` | the tgcu shim's changes since the Flash-Next repository's commit `fa41f7c` |
-| `exl3/` | the EXL3 expert library (device modules, host arms, CPU reference); `exl3_strata_a4.cu` + `strata_m4/build_a4.sh` build the kernel-A-at-4-tiles library the best config loads |
+| `exl3/` | the EXL3 expert library (device modules, host arms, CPU reference); `strata_m4/build_v11.sh` builds `libstrata_exl3_v11.dylib` (`a8w2` + `b8_m4_pf4` 4 blk/SM decode + zero-sync on-GPU prefill planner `pfv6`) |
 | `pack/` | the scripts that turn the Hugging Face files into the engine's runtime pack, with their receipts; `q8conv.py` makes the Q8_0 GGUFs |
 | `build/` | the ninja files and build script used on the mini (device fatbins in Docker, host objects with clang) |
 | `configs/` | configs of the climb as templates; `render.sh` fills the paths |
@@ -139,11 +128,9 @@ prefill gain since then comes from.
 
 ## Limits
 
-- One sequence at a time.
-- A 499K-token prompt takes 316 s before the first token.
+- Up to 4 concurrent sequences (`--batch 4`, 49,152 tokens/slot under batching; full 500,480 tokens solo).
+- A 499K-token prompt takes 140.9 s before the first token (3,542 tok/s).
 - If the engine is killed mid-transfer the dock's bridge needs a PCIe power cycle and a USB drain before the next
   start (`bench/recover.sh`). Stop the server with SIGTERM.
 - The 3090 needs the Chestnut dock and the patched tinygrad NV backend; this is not a stock CUDA setup.
-- Where the time goes now (GPU stage profile, `docs/PLAN.md`): ~11.2 ms per verify window of 2 tokens spread over many
-  small kernels (experts + shared expert ~2.9 ms, dense GEMVs ~3 ms, hyper-connection reads ~2.6 ms, combine ~1.2 ms,
-  head 0.63 ms at ~90% of bandwidth). The remaining levers are kernel work: the EXL3 MoE kernels and launch fusion.
+- All experiment rows (`#1`–`#177`) including every accept and reject are recorded in `docs/PLAN.md`.

@@ -1,0 +1,1 @@
+{"label": "v123-c4-0ctx", "ctx": 0, "conc": 4, "task": "prose", "think": 0, "waves": 2, "prompt_tokens": 75, "prefill_tok_s_first_stream": 791.4, "decode_tok_s_per_stream": 81.01, "aggregate_decode_tok_s": 302.57, "ttft_s_p50": 0.336, "ttft_s_max": 0.497, "output_tokens_mean": 500.8, "flags": []}

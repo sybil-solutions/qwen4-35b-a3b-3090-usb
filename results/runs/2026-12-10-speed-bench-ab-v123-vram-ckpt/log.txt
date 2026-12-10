@@ -1,0 +1,14 @@
+v123-vram-ckpt ctx=0 C1 wave 0 (warm-up): prompt=[73] prefill=[55.5] decode/stream=[164.45] agg=164.79 out=[490] ttft=[1.315] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 1: prompt=[73] prefill=[852.4] decode/stream=[166.51] agg=166.82 out=[544] ttft=[0.086] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 2: prompt=[73] prefill=[847.6] decode/stream=[165.37] agg=165.69 out=[509] ttft=[0.086] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 3: prompt=[75] prefill=[873.6] decode/stream=[168.19] agg=168.53 out=[509] ttft=[0.086] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 4: prompt=[72] prefill=[835.3] decode/stream=[164.47] agg=164.8 out=[502] ttft=[0.086] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 5: prompt=[72] prefill=[855.8] decode/stream=[160.99] agg=161.3 out=[527] ttft=[0.084] flags=[]
+v123-vram-ckpt ctx=0 C1 wave 6: prompt=[73] prefill=[855.9] decode/stream=[170.79] agg=171.17 out=[450] ttft=[0.085] flags=[]
+SUMMARY {"label": "v123-vram-ckpt", "ctx": 0, "conc": 1, "task": "prose", "think": 0, "waves": 6, "prompt_tokens": 73, "prefill_tok_s_first_stream": 855.8, "decode_tok_s_per_stream": 166.51, "aggregate_decode_tok_s": 166.82, "ttft_s_p50": 0.086, "ttft_s_max": 0.086, "output_tokens_mean": 506.8, "flags": []}
+v123-vram-ckpt ctx=8000 C1 wave 0: prompt=[7662] prefill=[3432.6] decode/stream=[156.81] agg=157.34 out=[300] ttft=[2.232] flags=[]
+v123-vram-ckpt ctx=8000 C1 wave 1: prompt=[8044] prefill=[3707.7] decode/stream=[160.32] agg=160.76 out=[372] ttft=[2.17] flags=[]
+v123-vram-ckpt ctx=8000 C1 wave 2: prompt=[7898] prefill=[3879.3] decode/stream=[156.9] agg=157.3 out=[389] ttft=[2.036] flags=[]
+SUMMARY {"label": "v123-vram-ckpt", "ctx": 8000, "conc": 1, "task": "prose", "think": 0, "waves": 3, "prompt_tokens": 7898, "prefill_tok_s_first_stream": 3707.7, "decode_tok_s_per_stream": 156.9, "aggregate_decode_tok_s": 157.34, "ttft_s_p50": 2.17, "ttft_s_max": 2.232, "output_tokens_mean": 353.7, "flags": []}
+v123-vram-ckpt ctx=32000 C1 wave 0: prompt=[30706] prefill=[4585.0] decode/stream=[156.46] agg=157.08 out=[254] ttft=[6.697] flags=[]
+SUMMARY {"label": "v123-vram-ckpt", "ctx": 32000, "conc": 1, "task": "prose", "think": 0, "waves": 1, "prompt_tokens": 30706, "prefill_tok_s_first_stream": 4585.0, "decode_tok_s_per_stream": 156.46, "aggregate_decode_tok_s": 157.08, "ttft_s_p50": 6.697, "ttft_s_max": 6.697, "output_tokens_mean": 254.0, "flags": []}
